@@ -2,7 +2,7 @@
 
 AST tabanlı semantik diff ve etki alanı (blast radius) motoru. Pull request'leri satır satır değil, derleyicinin gördüğü sözdizimi ağacı üzerinden karşılaştırır; biçim ve taşıma gürültüsünü ayıklar, gerçek mantık değişikliklerini sınıflandırır ve her değişikliğin projede hangi çağırıcıları, giriş noktalarını ve testleri etkilediğini deterministik olarak hesaplar.
 
-> **Durum:** Faz 1 — `blastree-ast` (parse, kanonik IR, Merkle hash, TS/TSX/JS/Python adaptörleri) tamam. CLI komutları henüz analiz yapmıyor.
+> **Durum:** Faz 2 — `blastree-ast` (parse, kanonik IR, Merkle hash, TS/TSX/JS/Python adaptörleri) ve `blastree-diff` (dört fazlı ağaç eşleme, sembol seviyesine toplama, değişiklik sınıflandırma, satır atfı) tamam. CLI komutları henüz analiz yapmıyor.
 >
 > Tam şartname: [docs/SPEC.tr.md](docs/SPEC.tr.md)
 

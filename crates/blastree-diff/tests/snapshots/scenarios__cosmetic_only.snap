@@ -1,0 +1,20 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+cosmetic updated `<module>` in format.ts [L1-1 -> L2-2] #7370d5cca08e7a5b
+    Reformatted module-level code (no semantic change)
+    - import_changed (cosmetic) 1 -> 2: moved `import { format, parse } from "./dates";`
+cosmetic updated `summary` in format.ts [L4-7 -> L5-12] exported #1e6d339438c658c4
+    Reformatted function `summary` (no semantic change)
+cosmetic updated `<module>` in mailer.py [L1-1 -> L2-2] #bd7bac4d293e9001
+    Reformatted module-level code (no semantic change)
+    - import_changed (cosmetic) 1 -> 2: moved `import os`
+cosmetic updated `send` in mailer.py [L6-12 -> L6-15] exported #1b904a3c3feb1162
+    Reformatted function `send` (no semantic change)
+cosmetic updated `_deliver` in mailer.py [L15-17 -> L18-24] #109cbf85505de5da
+    Reformatted function `_deliver` (no semantic change)
+--- lines ---
+format.ts: semantic 0, structural 0, cosmetic 15
+mailer.py: semantic 0, structural 0, cosmetic 19
+total: 34 changed, noise 100%

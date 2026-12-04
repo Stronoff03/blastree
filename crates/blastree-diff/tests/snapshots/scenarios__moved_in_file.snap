@@ -1,0 +1,9 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+structural moved `calculateTax` in pricing.ts [L12-15 -> L1-4] exported #9e152f3c1002f167
+    Moved function `calculateTax`: L12 -> L1
+--- lines ---
+pricing.ts: semantic 0, structural 7, cosmetic 3
+total: 10 changed, noise 100%

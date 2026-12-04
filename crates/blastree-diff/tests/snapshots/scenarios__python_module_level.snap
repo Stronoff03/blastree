@@ -1,0 +1,11 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+behavioral updated `<module>` in settings.py [L3-6 -> L3-6] #44d5e64b7dee0e89
+    Changed module-level code
+    - literal_changed (behavioral) 3 -> 3: `30` -> `60`
+    - call_changed (behavioral) 6 -> 6: `INFO` -> `DEBUG`
+--- lines ---
+settings.py: semantic 4, structural 0, cosmetic 0
+total: 4 changed, noise 0%

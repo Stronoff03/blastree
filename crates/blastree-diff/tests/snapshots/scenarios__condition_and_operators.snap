@@ -1,0 +1,14 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+behavioral updated `canEdit` in access.ts [L1-6 -> L1-6] exported #cb1e26735352fd3c
+    Changed function `canEdit`
+    - condition_changed (behavioral) - -> 2: added `!user.isAdmin`
+behavioral updated `isExpired` in access.ts [L8-10 -> L8-10] exported #5c3daeb70ec68e7f
+    Changed function `isExpired`
+    - operator_changed (behavioral) 9 -> 9: `>` -> `>=`
+    - literal_changed (behavioral) 9 -> 9: `3600` -> `7200`
+--- lines ---
+access.ts: semantic 4, structural 0, cosmetic 0
+total: 4 changed, noise 0%

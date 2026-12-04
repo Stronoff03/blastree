@@ -1,0 +1,18 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+behavioral inserted `capitalize` in strings.ts [- -> L1-3] exported #fc4cbf09816ecd5f
+    Added function `capitalize`
+structural cross_file_moved `slugify` in strings.ts (from utils.ts) [L5-10 -> L5-10] exported #808d0976732af1b4
+    Moved function `slugify`: utils.ts -> strings.ts
+structural inserted `<module>` in strings.ts [- -> L12-12] #5932ec0def7001df
+    Added module-level code
+    - export_changed (structural) - -> 12: added `export { slugify };`
+structural updated `<module>` in utils.ts [- -> L1-1] #bc4b8aa670ab5d40
+    Changed module-level code
+    - import_changed (structural) - -> 1: added `import { slugify } from "./strings";`
+--- lines ---
+strings.ts: semantic 3, structural 7, cosmetic 2
+utils.ts: semantic 0, structural 6, cosmetic 3
+total: 21 changed, noise 85%

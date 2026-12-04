@@ -1,0 +1,18 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+structural moved `Circle.describe` in shapes.ts [L12-14 -> L4-6] exported #46f6f1372c925f0e
+    Moved method `Circle.describe`: L12 -> L4
+behavioral updated `Circle.perimeter` in shapes.ts [L8-10 -> L12-14] exported #e8ce88b4e8a0b197
+    Changed method `Circle.perimeter`
+    - return_or_throw_changed (behavioral) - -> 13: added `2 * Math.PI * this.radius + 0`
+structural cross_file_moved `Square` in square.ts (from shapes.ts) [L17-27 -> L1-11] exported #e37b143194ab56d1
+    Moved class `Square`: shapes.ts -> square.ts
+structural inserted `<module>` in square.ts [- -> L13-13] #8c4dc041a47abf45
+    Added module-level code
+    - export_changed (structural) - -> 13: added `export { Square };`
+--- lines ---
+shapes.ts: semantic 2, structural 4, cosmetic 10
+square.ts: semantic 0, structural 12, cosmetic 1
+total: 29 changed, noise 93%

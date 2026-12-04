@@ -123,7 +123,7 @@ blastree/
 | Crate | Sorumluluk | Başlıca bağımlılıklar | WASM uyumlu |
 | :--- | :--- | :--- | :--- |
 | `blastree-ast` | Dil seçimi, parse, IR inşası, kanonikleştirme, Merkle hash, sembol/referans/imza çıkarımı, dosya politikası (saf fonksiyonlar) | `tree-sitter`, `tree-sitter-typescript`, `tree-sitter-javascript`, `tree-sitter-python`, `blake3`, `serde` | Evet* |
-| `blastree-diff` | Eşleme, aksiyon türetme, sembol toplama, sınıflandırma, satır atfı | `blastree-ast`, `rustc-hash`, `similar`, `serde` | Evet* |
+| `blastree-diff` | Eşleme, aksiyon türetme, sembol toplama, sınıflandırma, satır atfı | `blastree-ast`, `similar`, `blake3`, `serde` | Evet* |
 | `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `petgraph`, `globset`, `rustc-hash`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
 | `blastree-git` | git CLI çağrıları, merge-base, rename tespiti, içerik okuma, çalışma ağacı modu | `globset` (+ `std::process`) | Hayır |
 | `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-diff`, `blastree-graph`, `serde_json` | Evet |
@@ -400,14 +400,18 @@ pub enum EditAction {
 #[serde(rename_all = "snake_case")]
 pub enum EvidenceKind {
     ConditionChanged,
-    OperatorChanged,
+    OperatorChanged,          // Operatör veya anahtar kelime token'ı: `>` -> `>=`, `let` -> `const`
     CallChanged,
     LiteralChanged,
     ReturnOrThrowChanged,
+    ExpressionChanged,        // Diğer değişen ifadeler
     StatementInserted,
     StatementDeleted,
+    StatementMoved,           // Sıra değişikliği veya başka bloğa taşınma
     SignatureChanged,
     ExportRemoved,
+    ExportChanged,            // Export listesi / re-export değişti, export kaldırılmadı
+    ImportChanged,            // Import eklendi, silindi, değişti veya sırası değişti
     LocalRename,
     TypeAnnotationChanged,
     DanglingReference,
@@ -416,6 +420,7 @@ pub enum EvidenceKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Evidence {
     pub kind: EvidenceKind,
+    pub category: ChangeCategory,     // Bu kanıtın değişikliğe katkı yaptığı kategori
     pub old_line: Option<u32>,
     pub new_line: Option<u32>,
     pub detail: String,               // Ör. "`>` -> `>=`"
@@ -441,7 +446,34 @@ pub struct SemanticChange {
     pub evidence_truncated: u32,
     pub summary: String,
 }
+
+/// PR'daki bir dosya: base ve head sürümleri. Git rename'i tek çifttir;
+/// eklenen dosyada `old`, silinen dosyada `new` yoktur.
+pub struct FilePair<'a> { pub old: Option<&'a ParsedFile>, pub new: Option<&'a ParsedFile> }
+
+pub struct LineStats { pub semantic: u32, pub structural: u32, pub cosmetic: u32 } // total(), noise_ratio_percent()
+pub struct FileLineStats { pub file_path: String, pub old_file_path: Option<String>, pub lines: LineStats }
+
+pub struct DiffResult {
+    pub changes: Vec<SemanticChange>,   // (yol, satır, sembol, id) sırasıyla
+    pub files: Vec<FileLineStats>,      // Girdi sırasıyla
+    pub lines: LineStats,               // Toplam
+}
+
+/// Eşikler tamsayı yüzde olarak tutulur (deterministik karşılaştırma).
+pub struct DiffOptions {
+    pub min_height: u32,                // 2
+    pub dice_min_percent: u32,          // 50
+    pub rename_dice_min_percent: u32,   // 75
+    pub bag_same_name_min_percent: u32, // 30
+    pub bag_min_percent: u32,           // 75
+    pub max_evidence: usize,            // 20
+}
+
+pub fn diff_files(pairs: &[FilePair<'_>], options: &DiffOptions) -> DiffResult;
 ```
+
+Faz 2'de `blastree-diff` yalnızca PR'daki dosyaları görür. Proje genelinde bilgi gerektiren iki karar Faz 3'te `blastree-graph` tarafından yükseltilir: başka dosyaya taşınan export edilmiş sembol (eski yoldan import eden varsa `BreakingApi`) ve başka dosyalardan referans verilen silinmiş sembol (sarkan referans). `blastree-diff` bunları geçici olarak `Structural` raporlar; aynı dosya içindeki sarkan referansları ise kendisi bulur.
 
 ### 5.6. Graf ve Etki Alanı Modelleri (`blastree-graph`)
 
@@ -645,6 +677,9 @@ $$\text{Dice}(u, v) = \frac{2 \cdot |\{(x, y) \in M : x \in \text{desc}(u),\ y \
 
 - `Dice >= 0.5` olan en yüksek skorlu aday eşlenir. **Tanım düğümleri için ek kısıt:** sembol adları farklıysa eşik `0.75`'tir (yeniden adlandırma tespiti; daha düşük benzerlikte iki ayrı fonksiyon sayılır). Kökler her zaman eşlenir.
 - **Recovery:** Eşlenen her `(u, v)` çifti için eşlenmemiş çocuklar üç geçişte, sırayla, en uzun ortak altdizi (LCS) ile eşlenir: (1) aynı `subtree_hash`, (2) aynı `canonical_kind` + aynı `label`, (3) aynı `canonical_kind`. Bu adım olmadan `>` → `>=` veya `foo` → `bar` gibi yaprak değişiklikleri `Updated` yerine silme+ekleme olarak görünürdü.
+  - (3)'teki "aynı tür" kuralı anonim token'lar için genişletilir: aynı alan adındaki (`operator`, `kind`...) iki anonim yaprak uyumlu sayılır. `>` ve `>=` tree-sitter'da farklı türlerdir; bu kural olmadan operatör değişikliği `Updated` olamazdı.
+  - (2) ve (3)'te tanım düğümleri yalnızca aynı adlı bir tanımla eşlenir. Yeniden adlandırma tespiti yalnızca Dice eşiğiyle (`0.75`) yapılır; aksi halde birbirinin yerine eklenip silinen iki küçük fonksiyon yanlışlıkla `Renamed` olurdu.
+  - (2) ve (3) ile eşlenen çiftlere recovery özyinelemeli uygulanır.
 
 **Faz D — PR geneli benzerlik tabanlı taşıma (`CrossFileMovedAndUpdated`):**
 - Faz C'den sonra havuzlarda kalan tanımlar için Dice **kullanılamaz**: farklı dosyalardaki iki alt ağacın torunları hiç eşlenmemiştir, skor her zaman 0 olur. Bunun yerine eşleme gerektirmeyen **hash çantası benzerliği** kullanılır:
@@ -653,15 +688,19 @@ $$\text{BagSim}(u, v) = \frac{2 \cdot |B(u) \cap B(v)|}{|B(u)| + |B(v)|}$$
 
   Burada `B(x)`, `x`'in `height >= 2` olan torunlarının `subtree_hash` çoklu kümesidir (multiset kesişimi).
 - Aday kabul kuralları (aynı rol ailesi şartıyla): (a) **aynı ad**, bu ad her iki havuzda **tek** ve `BagSim >= 0.3`; veya (b) `BagSim >= 0.75`. `__init__`, `constructor`, `render`, `main` gibi yaygın adların çoklu adaylı olduğu durumlarda kural (a) uygulanmaz.
+- Kural (a)'da skor `max(BagSim, ShapeSim)`'dir. `ShapeSim` aynı formüldür ama tanımlayıcı adlarını (`identifier`, kısaltılmış özellik adları) yok sayan bir "şekil hash'i" çantası üzerinde hesaplanır. Böylece yerel değişkenleri yeniden adlandırılarak taşınan bir fonksiyon da eşlenir (§12.2 senaryosu). Kural (b) yalnızca `BagSim` kullanır; farklı adlı iki fonksiyonu şekil benzerliğiyle eşlemek yanlış pozitif üretirdi.
+- Havuzlar aynı dosya çiftindeki tanımları da içerir: bottom-up'ın kaçırdığı (ör. gövdesi tamamen yeniden yazılmış) aynı dosyadaki aynı adlı tanım burada eşlenir ve `Updated` olur.
 - Çiftler skora göre azalan, eşitlikte (eski yol, eski satır, yeni yol, yeni satır) sırasıyla 1:1 açgözlü (greedy) eşlenir. Kabul edilen her çift için iki alt ağaç arasında Faz A + Faz C çalıştırılarak iç aksiyonlar elde edilir.
 
 ### 6.5. Düğüm Aksiyonları
 
 Eşleme `M` üzerinden düğüm seviyesinde aksiyonlar türetilir:
 
-- **Deleted:** Eski ağaçta eşlenmemiş düğüm. **Inserted:** Yeni ağaçta eşlenmemiş düğüm.
-- **Updated:** Eşlenmiş yaprak/atomik düğüm çiftinin `label`'ı farklı.
-- **Moved:** Eşlenmiş `(u, v)` için `parent(u)` ile `parent(v)` birbirine eşlenmemişse **veya** `v`, eşlenmiş kardeşlerinin LCS'inde yer almıyorsa (sıra değişikliği).
+- **Deleted:** Eski ağaçta eşlenmemiş düğüm. **Inserted:** Yeni ağaçta eşlenmemiş düğüm. Yalnızca eşlenmemiş bölgenin **kökü** aksiyon üretir (ebeveyni eşlenmiş, dosya kökü olan veya kendisi bir tanım olan düğüm); bir eklenen ifadenin 10 düğümü 10 ayrı aksiyon değildir.
+- **Updated:** Eşlenmiş yaprak/atomik düğüm çiftinin `label`'ı (veya anonim token türü) farklı.
+- **Moved:** Eşlenmiş `(u, v)` için `parent(u)` ile `parent(v)` birbirine eşlenmemişse **veya** `v`, eşlenmiş kardeşlerinin en uzun artan altdizisinde (LIS) yer almıyorsa (sıra değişikliği).
+  - Tanım düğümlerinde "ebeveyn", sarmalayıcıların (`export_statement`, `lexical_declaration`...) üstündeki ilk düğümdür. Böylece bir fonksiyonun `export`'unun kaldırılması taşıma sayılmaz.
+  - `subtree_hash`'leri eşit bir çiftin çocuklarında sıra kontrolü yapılmaz: hash eşitliği sıranın kanonik olarak önemsiz olduğunu gösterir (ör. import belirteçleri).
 - **CrossFileMoved:** Faz B/D'de eşlenmiş tanım kökleri.
 
 > **Satır kayması taşıma değildir.** Bir dosyanın üstüne fonksiyon eklenince alttaki tüm fonksiyonların satır numaraları değişir ama kardeşler arasındaki göreli sıraları korunur; LCS kuralı sayesinde bunlar `Moved` raporlanmaz.
@@ -685,9 +724,26 @@ GumTree bir PR için yüzlerce düğüm aksiyonu üretir; rapor sembol bazlıdı
 | Hash eşit ama ham metin farklı (yorum, biçim, docstring) | `Updated` (kategori `Cosmetic`) |
 | Hash ve ham metin eşit, taşınmamış | Değişiklik üretilmez |
 
-4. Taşınan bir sınıfın değişmemiş metotları ayrıca raporlanmaz.
-5. Her düğüm aksiyonu, düğümün veya en yakın atasının rolüne göre bir `Evidence` kaydına dönüşür (ör. `ControlFlow`'un `condition` alanındaki değişiklik → `ConditionChanged`). Kanıtlar satır bazında birleştirilir ve değişiklik başına en fazla 20 tanesi tutulur.
-6. **Kararlı kimlik:** `id = hex(blake3(category | action | old_file_path | file_path | old_symbol | symbol | ordinal))[..16]`. Satır numaraları kimliğe dahil edilmez; böylece aynı değişiklik sonraki commit'lerde satırı kaysa bile aynı kimliği korur (SARIF `partialFingerprints` ve annotation tekilleştirme için).
+4. Taşınan bir sınıfın değişmemiş metotları ayrıca raporlanmaz. Benzer şekilde bütünüyle eklenen veya silinen bir sınıfın metotları değil, yalnızca en dıştaki tanım raporlanır.
+5. **Sarmalayıcılar:** Yalnızca tanımları saran bir düğüm (`export function f`, `const f = () => {}`; tanımlar dışında en fazla 4 düğüm) eklenir veya silinirse kanıt üretmez; tanım kendisi raporlanır. Sarmalayıcı taşınırsa içindeki tanımlar taşınmış sayılır.
+6. **"Ham metin farklı" karşılaştırması** iç içe tanımlar (sarmalayıcılarıyla birlikte) çıkarılarak yapılır. `<module>` için kalan parçalar ayrıca kırpılıp boşlukları tekleştirilir; böylece bir fonksiyon eklemek/silmek/taşımak `<module>` için sahte bir kozmetik değişiklik üretmez.
+7. Her düğüm aksiyonu bir `Evidence` kaydına dönüşür. Düğümden tanım köküne doğru yürünür ve ilk uyan kural kazanır:
+
+| Öncelik | Durum | Kanıt | Kategori |
+| :--- | :--- | :--- | :--- |
+| 1 | Bir import bildiriminin içinde | `ImportChanged` | Taşıma: `Cosmetic` (yan etkili import'ta `Structural`); yan etkili import ekleme/silme: `Behavioral`; diğerleri: `Structural` |
+| 2 | Bir export bildiriminin listesinde (bildirdiği tanımın içinde değil) | `ExportChanged`; silinen re-export: `ExportRemoved` | `Structural`; silinen re-export: `BreakingApi` |
+| 3 | Bir tip annotation'ının içinde | `TypeAnnotationChanged` | `Structural` |
+| 4 | Tanımın kendi parametre listesinde, default değer dışında | `SignatureChanged` | `Structural` (uyumsuzluk §6.8 ile ayrıca `BreakingApi` kanıtı ekler) |
+| 5 | Güncellenen anonim token | `OperatorChanged` | `Behavioral` |
+| 6 | `ControlFlow` düğümünün `condition` alanında | `ConditionChanged` | `Behavioral` |
+| 7 | Literal | `LiteralChanged` | `Behavioral` |
+| 8 | Eklenen/silinen/taşınan deyim (ebeveyni blok) | `StatementInserted` / `StatementDeleted` / `StatementMoved` | `Behavioral` |
+| 9 | Aynı deyim içinde en yakın `return`/`throw` veya çağrı | `ReturnOrThrowChanged` / `CallChanged` | `Behavioral` |
+| 10 | Diğer | aksiyona göre `StatementInserted` / `StatementDeleted` / `ExpressionChanged` / `StatementMoved` | `Behavioral` |
+
+   Arayüz/tip tanımlarının içindeki kanıtlar tablodan bağımsız olarak `Structural`'dır (tiplerin çalışma zamanı davranışı yoktur); ancak tanım export ediliyorsa bir üyenin silinmesi veya güncellenmesi kullanıcılarını kıracağı için `BreakingApi` olur. Tanımın kendi adının güncellenmesi kanıt üretmez (`Renamed` aksiyonudur). Eklenen veya silinen bir bölgenin içine/dışına taşınan düğüm kanıt olarak raporlanmaz (bölgenin kanıtı onu kapsar), yalnızca satır atfına katılır. Kanıtlar satır bazında birleştirilir ve değişiklik başına en fazla 20 tanesi tutulur (önce en yüksek kategoriler, sonra satır sırası).
+8. **Kararlı kimlik:** `id = hex(blake3(category | action | old_file_path | file_path | old_symbol | symbol | ordinal))[..16]` (alanlar `U+001F` ile ayrılır; `ordinal`, sıralanmış listede aynı alanlara sahip önceki değişikliklerin sayısıdır). Satır numaraları kimliğe dahil edilmez; böylece aynı değişiklik sonraki commit'lerde satırı kaysa bile aynı kimliği korur (SARIF `partialFingerprints` ve annotation tekilleştirme için).
 
 ### 6.7. Sınıflandırma Karar Matrisi
 
@@ -707,6 +763,7 @@ Bir değişikliğin kategorisi, kendisine uyan tüm kuralların **maksimumudur**
 | Yeni tanım eklendi (`Inserted`) | `Behavioral` | Öncelikli inceleme listesi |
 | Taşınırken (dosya içi/dışı) gövde değişti | `max(Structural, iç değişikliklerin kategorisi)` | İç değişikliğe göre |
 | Python modül seviyesi kodu değişti (import anında çalışır) | `Behavioral` | Öncelikli inceleme listesi |
+| Import bildirimi eklendi, silindi veya değişti (yan etkili import eklenmesi/silinmesi hariç: o `Behavioral`) | `Structural` | Detay bölümünde |
 | Export edilmeyen tanım silindi ama head'de hâlâ referans var | `Behavioral` + `DanglingReference` kanıtı | Öncelikli liste + annotation |
 | Export edilen tanım silindi, yeniden adlandırıldı veya export'u kaldırıldı | `BreakingApi` | Kırmızı uyarı + annotation |
 | Export edilen tanımın imzası uyumsuz değişti (§6.8) | `BreakingApi` | Kırmızı uyarı + annotation |
@@ -752,6 +809,8 @@ PR yorumundaki "480 değişen satırın %79'u kozmetik/taşıma" istatistiği ş
 3. `noise_ratio_percent = floor(100 × (kozmetik + yapısal) / toplam)`.
 
 Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bir fonksiyonda yalnızca koşul satırı semantik sayılır.
+
+> **Sınır:** Satır diff'i taşımaları bilmez. Bir metot sınıfın başına taşındığında Myers, taşınanı değil aradaki metotları silip yeniden eklenmiş gösterebilir; bu satırlar hiçbir aksiyonla kesişmediği için kozmetik sayılır. Gürültü oranı (`kozmetik + yapısal`) bundan etkilenmez, yalnızca ikisi arasındaki dağılım değişir.
 
 ---
 
@@ -1116,7 +1175,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 
 ### Faz 2 — `blastree-diff`: Eşleme, Aksiyonlar, Toplama, Sınıflandırma
 - **Yapılacaklar:** 4 fazlı eşleme (§6.4), düğüm aksiyonları (§6.5), sembol toplama (§6.6), sınıflandırma ve imza uyumluluğu (§6.7–6.8), satır atfı (§6.9).
-- **Kabul kriteri:** §12.2'deki diff senaryoları `insta` snapshot testlerinden geçer (sarkan referans gerektirenler hariç; onlar Faz 3'te).
+- **Kabul kriteri:** §12.2'deki diff senaryoları `insta` snapshot testlerinden geçer (sarkan referans gerektirenler hariç; onlar Faz 3'te). Senaryolar `tests/fixtures/diff/<senaryo>/{base,head}/` altında tutulur; dosyalar göreli yola göre eşlenir, testler `crates/blastree-diff/tests/scenarios.rs` içindedir ve her senaryoyu determinizm için iki kez çalıştırır.
 
 ### Faz 3 — `blastree-graph`: Çağrı Grafiği, Blast Radius, Risk
 - **Yapılacaklar:** Modül çözümleme (§7.2), kenar çözümleme ve güven (§7.3), hayalet düğüm ve sarkan referans (§7.4), reverse BFS (§7.5), giriş noktası/test tespiti (§7.6), risk skoru (§7.7).

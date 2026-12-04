@@ -1,0 +1,16 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+breaking_api updated `find_user` in users.py [L1-2 -> L1-2] exported #817001976d450023
+    Changed function `find_user`
+    - signature_changed (breaking_api) 1 -> 1: parameter `user_id` renamed to `uid`
+    - local_rename (structural) 1 -> 1: `user_id` -> `uid`
+    - local_rename (structural) 2 -> 2: `user_id` -> `uid`
+structural updated `_query` in users.py [L5-6 -> L5-6] #bdaf23710ef72b89
+    Changed function `_query`
+    - local_rename (structural) 5 -> 5: `user_id` -> `key`
+    - local_rename (structural) 6 -> 6: `user_id` -> `key`
+--- lines ---
+users.py: semantic 0, structural 8, cosmetic 0
+total: 8 changed, noise 100%

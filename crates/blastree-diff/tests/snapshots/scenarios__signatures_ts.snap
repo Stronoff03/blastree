@@ -1,0 +1,18 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+structural updated `search` in api.ts [L1-3 -> L1-3] exported #999a93e4b5ab7b75
+    Changed function `search`
+    - signature_changed (structural) - -> 1: added `limit?: number`
+breaking_api updated `paginate` in api.ts [L5-7 -> L5-7] exported #489db6b28c8ee07a
+    Changed function `paginate`
+    - signature_changed (structural) - -> 5: added `pageSize: number`
+    - signature_changed (breaking_api) 5 -> 5: required parameter `pageSize` added
+structural updated `highlight` in api.ts [L9-11 -> L9-11] exported #e50dbdb9e9c1d788
+    Changed function `highlight`
+    - local_rename (structural) 9 -> 9: `text` -> `source`
+    - local_rename (structural) 10 -> 10: `text` -> `source`
+--- lines ---
+api.ts: semantic 0, structural 6, cosmetic 2
+total: 8 changed, noise 100%

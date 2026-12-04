@@ -1,0 +1,9 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+behavioral inserted `emptyCart` in cart.ts [- -> L1-3] exported #1d2a87efbce23848
+    Added function `emptyCart`
+--- lines ---
+cart.ts: semantic 3, structural 0, cosmetic 1
+total: 4 changed, noise 25%

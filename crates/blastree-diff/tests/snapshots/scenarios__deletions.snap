@@ -1,0 +1,21 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+breaking_api updated `clearAll` in store.ts [L9-11 -> L5-7] exported #0cf438c126f89ad9
+    Changed function `clearAll`
+    - export_removed (breaking_api) 9 -> 5: `clearAll` is no longer exported
+breaking_api deleted `legacyGet` in store.ts [L5-7 -> -] exported #b8ee058f9289269d
+    Removed function `legacyGet`
+    - export_removed (breaking_api) 5 -> -: exported `legacyGet` deleted
+breaking_api renamed `retrieveItem` in store.ts (was `fetchItem`) [L21-23 -> L13-15] exported #66af9949b90cb938
+    Renamed function `fetchItem` to `retrieveItem`
+    - export_removed (breaking_api) 21 -> 13: exported `fetchItem` renamed to `retrieveItem`
+structural deleted `unusedHelper` in store.ts [L17-19 -> -] #e6a68c59d90de900
+    Removed function `unusedHelper`
+behavioral deleted `audit` in store.ts [L25-27 -> -] #d73ec65b84a9223d
+    Removed function `audit`
+    - dangling_reference (behavioral) - -> 18: `audit` is still referenced
+--- lines ---
+store.ts: semantic 5, structural 6, cosmetic 5
+total: 16 changed, noise 68%

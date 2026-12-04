@@ -1,0 +1,14 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+structural updated `<module>` in checkout.ts [- -> L1-1] #33be8bec1feb2275
+    Changed module-level code
+    - import_changed (structural) - -> 1: added `import { cartTotal } from "./totals";`
+behavioral cross_file_moved_and_updated `cartTotal` in totals.ts (from checkout.ts) [L6-15 -> L1-10] exported #89a2427e8e3468b7
+    Moved and changed function `cartTotal`: checkout.ts -> totals.ts
+    - operator_changed (behavioral) 11 -> 6: `>` -> `>=`
+--- lines ---
+checkout.ts: semantic 1, structural 9, cosmetic 3
+totals.ts: semantic 1, structural 9, cosmetic 0
+total: 23 changed, noise 91%
