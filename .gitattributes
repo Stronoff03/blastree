@@ -1,0 +1,12 @@
+# Normalize all text files to LF in the repository and working tree.
+# Snapshot tests and fixtures depend on exact bytes, so line endings must not
+# change between Linux and Windows checkouts.
+* text=auto eol=lf
+
+# Windows-only scripts keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Test fixtures are compared byte-for-byte; never rewrite them.
+tests/fixtures/** -text

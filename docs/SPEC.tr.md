@@ -1,0 +1,1172 @@
+# Blastree — AST Tabanlı Semantik Diff ve Etki Alanı (Blast Radius) Motoru
+
+**Teknik Mimari ve Uygulama Şartnamesi — Sürüm 1.0 (düzeltilmiş)**
+
+## 0. Doküman Hakkında
+
+Bu doküman, ilk taslak şartnamenin (`semantic_diff_engine_spec.md`) gözden geçirilmiş, hataları düzeltilmiş ve eksikleri tamamlanmış halidir. Proje sonunda İngilizce `docs/SPEC.md` olarak çevrilecek; bu dosya Türkçe kopya olarak kalacaktır.
+
+- Rust tipleri, trait'ler, CLI bayrakları ve JSON alan adları İngilizcedir (koddur, çevrilmez).
+- "MUST / SHOULD" yerine Türkçe karşılıklar kullanılır: **zorunlu**, **önerilir**, **opsiyonel**.
+- Taslaktan yapılan tüm değişiklikler [Ek A](#ek-a-taslak-şartnameden-farklar)'da listelenmiştir.
+
+---
+
+## 1. Vizyon ve Problem
+
+### 1.1. Problem
+
+Geleneksel `git diff` (Myers/Patience satır algoritmaları) kodu program olarak değil düz metin olarak işler. Büyük refactor'larda, otomatik formatlamalarda veya yapay zekâ kodlama ajanlarının ürettiği geniş PR'larda:
+
+- Bir fonksiyonun dosya içinde veya dosyalar arasında taşınması yüzlerce satır silme ve ekleme olarak görünür.
+- Yorum, girinti, satır bölme, tırnak/virgül stili ve import sıralaması değişiklikleri gerçek mantık değişikliğini gizler.
+- İnceleyici, değişen bir fonksiyonun projenin geri kalanında hangi servisleri, API endpoint'lerini veya testleri etkilediğini tek bakışta göremez.
+
+### 1.2. Hedef
+
+**Blastree**: kodu derleyicinin gördüğü yapısal ağaç (AST) üzerinden karşılaştıran, değişiklikleri anlamına göre sınıflandıran ve her değişikliğin proje genelindeki etki alanını hesaplayan, **%100 deterministik**, yapay zekâ kullanmayan, **Rust + Tree-sitter** tabanlı bir analiz motoru.
+
+Deterministik şu anlama gelir: aynı girdi (aynı repo içeriği, aynı revizyonlar, aynı konfigürasyon) her makinede ve her işletim sisteminde **bayt-bayt aynı** çıktıyı üretir (bkz. §11.1).
+
+### 1.3. Ürün Çıktıları
+
+1. **Yerel CLI aracı (`blastree`):** İki dosya, iki commit veya mevcut çalışma ağacı arasında semantik diff ve etki alanı raporu üretir. Formatlar: Terminal, JSON, Markdown, SARIF 2.1.0.
+2. **GitHub Action:** Her PR açıldığında veya güncellendiğinde çalışır; PR'a idempotent (tekrar çalıştığında mevcut yorumu güncelleyen) bir özet yorum basar, **Files Changed** ekranında ilgili satırlara **Check Run Annotation** ekler ve opsiyonel olarak CI kapısı (gate) gibi davranıp merge'ü engelleyebilir.
+3. **WebAssembly köprüsü (ileri faz, opsiyonel):** Aynı Rust çekirdeğinin tarayıcıya derlenip sunucusuz bir tarayıcı eklentisinde çalıştırılması.
+
+### 1.4. Kapsam Dışı (Non-goals)
+
+- Tip denetimi (type checking) yapılmaz; TypeScript derleyicisi veya mypy çalıştırılmaz.
+- Kod derlenmez ve **asla çalıştırılmaz**; yalnızca ayrıştırılır (parse).
+- Dinamik dispatch (ör. `obj.run()`) kesin olarak çözülmez; bu tür kenarlar `Heuristic` güvenle işaretlenir.
+- Dış bağımlılıkların (`node_modules`, site-packages) içi analiz edilmez; yalnızca repo içi kod indekslenir.
+
+---
+
+## 2. Terimler
+
+| Terim | Anlamı |
+| :--- | :--- |
+| **base / head** | Karşılaştırılan eski ve yeni revizyonlar. PR'da base = hedef dal, head = PR dalının son commit'i. |
+| **merge-base** | `git merge-base base head`. Karşılaştırma her zaman `merge-base..head` arasında yapılır (GitHub "Files Changed" ile aynı, üç noktalı diff semantiği). |
+| **Sembol (symbol)** | Fonksiyon, metot, sınıf, arayüz/tip tanımı veya dosyanın modül seviyesi kodu (`<module>`). |
+| **Nitelikli ad (qualified name)** | Dosya içinde sembolü tekil kılan ad: `PriceCalc.apply`, `outer.inner`, `<module>`. |
+| **Değişiklik (change)** | Sembol seviyesinde toplanmış tek bir `SemanticChange` kaydı. |
+| **Tohum (seed)** | Etki alanı aramasının başladığı, kategorisi `Behavioral` veya `BreakingApi` olan değişiklik. |
+| **Kesin etkilenen** | Tohuma `Exact` veya `SameModule` kenarlarla bağlı çağırıcı. |
+| **Olası etkilenen** | Zincirinde en az bir `Heuristic` kenar bulunan çağırıcı. |
+| **Giriş noktası (entry point)** | HTTP route, CLI/main, zamanlanmış iş veya paketin dışa açık API'si (bkz. §7.6). |
+| **Sarkan referans (dangling reference)** | Head'de hâlâ var olan ama artık var olmayan bir sembolü (silinmiş/taşınmış/yeniden adlandırılmış) gösteren import veya çağrı. |
+
+---
+
+## 3. Sistem Mimarisi ve Veri Akışı
+
+Sistem, gevşek bağlı altı aşamalı bir boru hattıdır:
+
+```text
+ ┌──────────────┐   dosya listesi, base/head içerikleri, rename çiftleri
+ │ 1. Git Ingest │──────────────────────────────────────────────┐
+ └──────────────┘                                               ▼
+ ┌────────────────────────────┐   AstArena (base + head)   ┌─────────────────────┐
+ │ 2. Parse + Kanonikleştirme │──────────────────────────▶ │ 3. Ağaç Eşleme (4 faz)│
+ └────────────────────────────┘                             └─────────┬───────────┘
+            │ head ağacının tamamı                                    │ eşleme (mapping)
+            ▼                                                         ▼
+ ┌────────────────────────────┐   tohumlar    ┌──────────────────────────────────────┐
+ │ 5. Çağrı Grafiği + Blast   │◀──────────────│ 4. Aksiyon + Toplama + Sınıflandırma │
+ │    Radius + Risk Skoru     │               └──────────────────────────────────────┘
+ └─────────────┬──────────────┘
+               ▼
+ ┌──────────────────────────────────────────────────────────────┐
+ │ 6. Raporlama: Terminal / JSON / Markdown / SARIF / Check Run │
+ └──────────────────────────────────────────────────────────────┘
+```
+
+1. **Git Ingest (`blastree-git`):** merge-base'i hesaplar; değişen dosyaları rename tespitiyle listeler; değişen dosyaların base ve head içeriklerini, ayrıca çağrı grafiği için head ağacındaki tüm desteklenen dosyaların içeriklerini belleğe okur. Dosya politikası (§6.1) burada uygulanır.
+2. **Parse ve Kanonikleştirme (`blastree-ast`):** Değişen dosyaların base ve head sürümlerini, ayrıca head'deki değişmemiş dosyaları (bir kez) paralel olarak parse eder ve kanonik IR ağaçları (`AstArena`) üretir.
+3. **Ağaç Eşleme (`blastree-diff`):** Dört fazlı eşleme: dosya içi top-down → PR geneli birebir taşıma → dosya içi bottom-up + recovery → PR geneli benzerlik tabanlı taşıma (§6.4).
+4. **Aksiyon, Toplama ve Sınıflandırma (`blastree-diff`):** Düğüm seviyesindeki eşlemeden ekleme/silme/güncelleme/taşıma aksiyonlarını türetir, bunları sembol seviyesine toplar ve her değişikliği dört kategoriden birine atar.
+5. **Çağrı Grafiği ve Etki Alanı (`blastree-graph`):** Head ağacından güven etiketli çağrı grafiğini kurar, silinen semboller için hayalet düğümler ekler, tohumlardan geriye doğru BFS yürütür ve risk skorunu hesaplar.
+6. **Raporlama (`blastree-report` + `blastree-cli`):** Sonucu terminal tablosuna, JSON'a, Markdown PR yorumuna, SARIF 2.1.0'a ve GitHub Check Run annotation'larına dönüştürür.
+
+---
+
+## 4. Rust Workspace ve Crate Mimarisi
+
+### 4.1. Dizin Yapısı
+
+```text
+blastree/
+├── Cargo.toml                  # Workspace tanımı, ortak bağımlılık sürümleri ve lint'ler
+├── rust-toolchain.toml         # stable + rustfmt + clippy
+├── action.yml                  # Composite GitHub Action (Faz 5)
+├── .github/workflows/          # ci.yml, release.yml
+├── docs/
+│   └── SPEC.tr.md              # Bu doküman
+├── crates/
+│   ├── blastree-ast/           # Tree-sitter sarmalayıcı, dil adaptörleri, kanonikleştirme, hash
+│   ├── blastree-diff/          # 4 fazlı eşleme, aksiyonlar, toplama, sınıflandırma
+│   ├── blastree-graph/         # Modül çözümleme, çağrı grafiği, blast radius, risk skoru
+│   ├── blastree-git/           # git CLI arka ucu, dosya okuma, dosya politikası uygulaması
+│   ├── blastree-report/        # Terminal, JSON, Markdown, SARIF, annotation payload'ları
+│   ├── blastree-cli/           # `blastree` binary'si; entegrasyon testleri: tests/
+│   └── blastree-wasm/          # (Faz 6) wasm-bindgen dışa aktarım katmanı
+└── tests/
+    └── fixtures/               # Test verisi (kod değil): senaryo repoları ve dosya çiftleri
+```
+
+> **Not:** Cargo, workspace kökündeki `tests/` klasörünü derlemez (kök bir paket değildir). Bu yüzden entegrasyon ve snapshot testleri `crates/blastree-cli/tests/` (ve ilgili crate'lerin kendi `tests/` klasörleri) altında yaşar; kökteki `tests/fixtures/` yalnızca veri içerir.
+
+### 4.2. Crate Sorumlulukları ve Bağımlılıklar
+
+| Crate | Sorumluluk | Başlıca bağımlılıklar | WASM uyumlu |
+| :--- | :--- | :--- | :--- |
+| `blastree-ast` | Dil seçimi, parse, IR inşası, kanonikleştirme, Merkle hash, sembol/referans/imza çıkarımı, dosya politikası (saf fonksiyonlar) | `tree-sitter`, `tree-sitter-typescript`, `tree-sitter-javascript`, `tree-sitter-python`, `blake3`, `serde` | Evet* |
+| `blastree-diff` | Eşleme, aksiyon türetme, sembol toplama, sınıflandırma, satır atfı | `blastree-ast`, `rustc-hash`, `similar`, `serde` | Evet* |
+| `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `petgraph`, `globset`, `rustc-hash`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
+| `blastree-git` | git CLI çağrıları, merge-base, rename tespiti, içerik okuma, çalışma ağacı modu | `globset` (+ `std::process`) | Hayır |
+| `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-diff`, `blastree-graph`, `serde_json` | Evet |
+| `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon, GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `ureq` (rustls), `tracing`, `tracing-subscriber` | Hayır |
+| `blastree-wasm` | Tarayıcı eklentisi için JS/TS bağlayıcı arayüzü | `blastree-ast`, `blastree-diff`, `wasm-bindgen` | Evet* |
+
+\* Tree-sitter çekirdeği ve gramerleri C kodudur. `wasm32-unknown-unknown` hedefine derlenmeleri clang + wasm hedefi gerektirir; bu Faz 6'dan önce bir **teknik keşif (spike)** ile doğrulanmalıdır. Spike başarısız olursa alternatif: `wasm32-wasip1` hedefi veya parse için `web-tree-sitter` (JS) kullanıp IR'ı köprüden geçirmek.
+
+**Teknoloji kararları (taslaktan farklı):**
+
+- **git CLI** (`git2`/`gix` yerine): C bağımlılığı yok, GitHub runner'larında hazır, rename semantiği GitHub ile aynı. `GitBackend` trait'i arkasında soyutlanır; ileride `gix`'e geçmek mümkün kalır.
+- **`ureq`** (`octocrab` + `tokio` yerine): Action modunda toplam birkaç API çağrısı yapılır; async runtime gereksizdir ve binary küçülür.
+- **Düz `std::fmt`** (`handlebars` yerine): Şablon motoru olmadan deterministik ve snapshot testine uygun Markdown üretimi.
+
+### 4.3. Mimari Kurallar (zorunlu)
+
+1. `blastree-ast`, `blastree-diff`, `blastree-graph` ve `blastree-report` **asla** dosya sistemine (`std::fs`), ağa veya ortam değişkenlerine erişmez; tüm girdileri bellek içi (`&str` / `&[u8]` / yapılandırma struct'ları) alır. Dosya taraması ve `.gitignore` işleme `blastree-git`'in işidir.
+2. `blastree-graph` içindeki `rayon` paralelliği `#[cfg(feature = "parallel")]` arkasındadır (varsayılan açık, WASM'da kapalı).
+3. Bağımlılık yönü döngüsüzdür: `ast ← diff ← graph ← report ← cli` ve `git ← cli`.
+4. Her crate kendi seçenek struct'ını tanımlar (`DiffOptions`, `GraphOptions`, `ReportOptions`); `.blastree.toml` yalnızca `blastree-cli`'de okunur ve bu struct'lara eşlenir.
+5. §11.1'deki determinizm kuralları tüm crate'ler için bağlayıcıdır.
+
+---
+
+## 5. Veri Modelleri ve Trait Sözleşmeleri
+
+### 5.1. Normalize Edilmiş AST Ara Temsili (`blastree-ast`)
+
+Tree-sitter ağaçları kaynak metne ve kendi bellek yapısına bağlıdır; karşılaştırma için ek metadata gerekir. Bu yüzden arena tabanlı (indeks referanslı) bir IR kullanılır.
+
+```rust
+pub type NodeId = u32;
+pub type Hash32 = [u8; 32];
+
+/// 1 tabanlı satır, 0 tabanlı bayt sütunu. Raporlarda satır+sütun kullanılır.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Span {
+    pub start_byte: u32,
+    pub end_byte: u32,
+    pub start_line: u32,
+    pub start_col: u32,
+    pub end_line: u32,
+    pub end_col: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SemanticRole {
+    Module,
+    FunctionDef,
+    MethodDef,
+    ClassOrStructDef,
+    InterfaceOrTraitDef,
+    TypeAliasDef,
+    ImportDecl,
+    ExportDecl,
+    CallExpr,
+    ControlFlow,    // if, match/switch, for, while, try/catch, ternary
+    ReturnOrThrow,  // return, throw/raise, yield
+    Literal,
+    TypeAnnotation,
+    Other,
+}
+
+#[derive(Debug, Clone)]
+pub struct IrNode {
+    pub parent: Option<NodeId>,
+    pub children: Vec<NodeId>,          // Yalnızca hash'e giren (semantik) çocuklar
+    pub kind: &'static str,             // Kanonik tür adı (tree-sitter türü veya takma adı)
+    pub field: Option<&'static str>,    // Ebeveyndeki tree-sitter alan adı (ör. "condition")
+    pub role: SemanticRole,
+    pub label: Option<String>,          // Yalnızca yaprak/atomik düğümlerde: kanonik token
+    pub subtree_hash: Hash32,           // Blake3 Merkle hash (§6.3)
+    pub height: u32,                    // Yaprak = 1
+    pub size: u32,                      // Kendisi dahil alt ağaçtaki düğüm sayısı
+    pub span: Span,
+}
+
+#[derive(Debug, Clone)]
+pub struct AstArena {
+    pub file_path: String,              // Repo köküne göre, '/' ayraçlı
+    pub language: LanguageId,
+    pub source: std::sync::Arc<str>,
+    pub root: NodeId,
+    pub nodes: Vec<IrNode>,             // Ön-sıra (pre-order) dizilimi; NodeId = indeks
+    pub trivia: Vec<Trivia>,            // Yorumlar ve docstring'ler (hash dışı kozmetik kanal)
+    pub parse_errors: Vec<Span>,        // ERROR / MISSING düğümleri
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LanguageId { TypeScript, Tsx, JavaScript, Python }
+
+#[derive(Debug, Clone)]
+pub struct Trivia { pub kind: TriviaKind, pub span: Span }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TriviaKind { Comment, Docstring }
+```
+
+Taslağa göre değişiklikler: düğüm başına `normalized_text: String` yerine yalnızca yapraklarda `label` (iç düğümlerde metin saklamak O(n²) bellek demektir); `field`, `size` ve sütunlu `Span` eklendi; tree-sitter boşluk düğümü üretmediği için `Whitespace` rolü kaldırıldı; yorum ve docstring'ler `trivia` kanalına alındı; `kind` tree-sitter'ın döndürdüğü `&'static str` olarak tutulur.
+
+### 5.2. Semboller ve Referanslar
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolDef {
+    pub qualified_name: String,       // "PriceCalc.apply", "outer.inner", "<module>"
+    pub name: String,                 // Son segment: "apply"
+    pub role: SemanticRole,
+    pub node: NodeId,
+    pub is_exported: bool,
+    pub export_names: Vec<String>,    // Dışa açıldığı adlar: "default", "b" (export { a as b })
+    pub signature: Option<Signature>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ImportedName {
+    Named(String),   // import { a } / from m import a
+    Default,         // import a from "m"
+    Namespace,       // import * as ns / import pkg.mod as m
+    SideEffect,      // import "./polyfill"
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum ReferenceKind {
+    Import { module: String, imported: ImportedName, local: String },
+    ReExport { module: String, imported: ImportedName, exported: String },
+    Call { qualifier: Option<String> },   // `service.process()` için Some("service")
+    New { qualifier: Option<String> },    // `new Foo()`
+    JsxElement,                           // `<PriceTag />`
+    Decorator,                            // `@app.get("/x")`
+    ValueRef,                             // Değer olarak geçilen ad: `app.get("/x", handler)`
+    Extends,                              // `class A extends B` / `class A(B)`
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SymbolReference {
+    pub from_symbol: String,   // Referansı içeren sembolün nitelikli adı; modül seviyesi için "<module>"
+    pub target: String,        // Yazıldığı haliyle hedef adın son segmenti
+    pub kind: ReferenceKind,
+    pub span: Span,
+}
+```
+
+### 5.3. İmza Modeli
+
+```rust
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Signature {
+    pub params: Vec<Param>,
+    pub return_type: Option<String>,   // Kanonik tip metni (TS / Python annotation)
+    pub is_async: bool,
+    pub is_generator: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Param {
+    pub name: String,
+    pub kind: ParamKind,
+    pub optional: bool,                // `?` veya default değer var
+    pub type_text: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ParamKind {
+    Positional,       // TS/JS parametreleri; Python'da hem konumsal hem keyword verilebilen
+    PositionalOnly,   // Python: `/` öncesi
+    KeywordOnly,      // Python: `*` veya `*args` sonrası
+    Rest,             // TS `...args`, Python `*args`
+    KeywordRest,      // Python `**kwargs`
+}
+```
+
+### 5.4. Dil Adaptörü (`LanguageAdapter`)
+
+Yeni bir dil eklemek için çekirdek motor değiştirilmez; yalnızca bu trait implemente edilir. Tree-sitter düğümüne erişen metotlar yalnızca IR inşası sırasında çağrılır; geri kalanlar IR üzerinde çalışır (test edilebilirlik ve WASM için).
+
+```rust
+pub enum NodeTreatment {
+    Keep,      // Normal düğüm
+    Drop,      // Anlamsız ayraç token'ı: `,` `;` `(` `)` `{` `}` `[` `]` ...
+    Unwrap,    // Tek çocuğuyla değiştirilir: gereksiz gruplama parantezi
+    Atomic,    // Alt ağacı tek yaprağa indirgenir: string, sayı, regex
+    Trivia,    // Hash dışı kozmetik kanal: yorum, docstring
+}
+
+pub trait LanguageAdapter: Send + Sync {
+    fn id(&self) -> LanguageId;
+    fn file_extensions(&self) -> &'static [&'static str];
+    fn tree_sitter_language(&self) -> tree_sitter::Language;
+
+    // --- IR inşası sırasında (tree-sitter düğümü üzerinde) ---
+    fn treatment(&self, node: &tree_sitter::Node, source: &[u8]) -> NodeTreatment;
+    /// Hash için kanonik tür adı (ör. Python `expression_list` -> `tuple`).
+    fn canonical_kind(&self, node: &tree_sitter::Node) -> &'static str;
+    /// Atomic düğümün kanonik etiketi (tırnak, kaçış dizisi, sayı tabanı...).
+    fn canonicalize_atomic(&self, node: &tree_sitter::Node, raw: &str) -> String;
+    fn classify_role(&self, node: &tree_sitter::Node, source: &[u8]) -> SemanticRole;
+
+    // --- IR üzerinde ---
+    fn extract_definitions(&self, arena: &AstArena) -> Vec<SymbolDef>;
+    fn extract_references(&self, arena: &AstArena) -> Vec<SymbolReference>;
+    fn entry_point_hints(&self, arena: &AstArena, defs: &[SymbolDef]) -> Vec<EntryPointHint>;
+}
+```
+
+`is_exported`, imza ve docstring tespiti `extract_definitions` içinde yapılır, çünkü dosya bağlamı gerektirir (ör. Python `__all__`, TS `export { a as b }` listeleri).
+
+### 5.5. Diff Modelleri (`blastree-diff`)
+
+```rust
+/// Düşükten yükseğe sıralıdır; bir değişikliğin kategorisi, kurallarının maksimumudur.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeCategory {
+    Cosmetic,      // Yorum, biçim, eşdeğer yazım, import sırası, docstring
+    Structural,    // Taşıma, yerel yeniden adlandırma, yalnızca tip annotation'ı (export dışı)
+    Behavioral,    // Koşul, döngü, çağrı, literal, dönüş/hata akışı, yeni kod
+    BreakingApi,   // Dışa açık API'yi kıran değişiklik (§6.7, §6.8)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EditAction {
+    Inserted,
+    Deleted,
+    Updated,
+    Renamed,
+    Moved,
+    MovedAndUpdated,
+    CrossFileMoved,
+    CrossFileMovedAndUpdated,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceKind {
+    ConditionChanged,
+    OperatorChanged,
+    CallChanged,
+    LiteralChanged,
+    ReturnOrThrowChanged,
+    StatementInserted,
+    StatementDeleted,
+    SignatureChanged,
+    ExportRemoved,
+    LocalRename,
+    TypeAnnotationChanged,
+    DanglingReference,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Evidence {
+    pub kind: EvidenceKind,
+    pub old_line: Option<u32>,
+    pub new_line: Option<u32>,
+    pub detail: String,               // Ör. "`>` -> `>=`"
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LineRange { pub start: u32, pub end: u32 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SemanticChange {
+    pub id: String,                        // Kararlı parmak izi (§6.6)
+    pub file_path: String,                 // Head yolu (silinmişse base yolu)
+    pub old_file_path: Option<String>,     // Dosya rename'i veya CrossFileMoved kaynağı
+    pub symbol: Option<String>,            // Head'deki nitelikli ad
+    pub old_symbol: Option<String>,        // Renamed / farklı ise base'deki nitelikli ad
+    pub role: SemanticRole,
+    pub action: EditAction,
+    pub category: ChangeCategory,
+    pub is_exported: bool,
+    pub old_span: Option<LineRange>,
+    pub new_span: Option<LineRange>,
+    pub evidence: Vec<Evidence>,           // En fazla 20 kayıt; fazlası `evidence_truncated`
+    pub evidence_truncated: u32,
+    pub summary: String,
+}
+```
+
+### 5.6. Graf ve Etki Alanı Modelleri (`blastree-graph`)
+
+```rust
+/// Düşükten yükseğe sıralıdır: `Heuristic < SameModule < Exact`.
+/// Bir zincirin güveni, kenarlarının `min()` değeridir (en zayıf halka).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeConfidence {
+    Heuristic,     // Tipi bilinmeyen nesne üzerinden çağrı, çok adaylı eşleşme
+    SameModule,    // Dolaylı yolla çözümlenmiş hedef (barrel re-export, kalıtım, alias geri düşüşü)
+    Exact,         // Aynı dosya içi tanım veya doğrudan çözümlenmiş açık import
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct SymbolKey { pub file_path: String, pub qualified_name: String }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryPointKind { HttpRoute, Main, ScheduledJob, PublicPackageExport, Configured }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastRadiusItem {
+    pub symbol: SymbolKey,
+    pub line: u32,                          // Etkilenen sembolün tanım satırı
+    pub hop_distance: u32,                  // Değişen sembolden kaç çağrı uzakta (>= 1)
+    pub confidence: EdgeConfidence,         // Zincir boyunca en düşük kenar güveni
+    pub entry_point: Option<EntryPointKind>,
+    pub is_test_file: bool,
+    pub call_chain: Vec<String>,            // Ör. ["checkoutHandler", "applyPromo", "calculateTax"]
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlastRadius {
+    pub change_id: String,
+    pub changed_symbol: SymbolKey,
+    pub definite: Vec<BlastRadiusItem>,     // Exact / SameModule
+    pub possible: Vec<BlastRadiusItem>,     // Heuristic
+    pub dangling_references: Vec<Location>, // §7.4
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Location { pub file_path: String, pub line: u32, pub col: u32 }
+```
+
+### 5.7. Üst Düzey Rapor Modeli (JSON şema v1)
+
+```rust
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisReport {
+    pub schema_version: u32,              // = 1
+    pub tool_version: String,
+    pub base: RevisionInfo,               // { requested: "main", sha: "<merge-base sha>" }
+    pub head: RevisionInfo,               // { requested: "HEAD", sha: "..." } veya working tree
+    pub stats: Stats,
+    pub changes: Vec<SemanticChange>,     // (file_path, satır, symbol, id) sırasıyla
+    pub blast_radius: Vec<BlastRadius>,
+    pub risk: RiskAssessment,
+    pub non_ast_files: Vec<NonAstFile>,   // Desteklenmeyen / hariç tutulan / fallback dosyalar
+    pub warnings: Vec<Warning>,           // Parse hatası, limit aşımı, çözülemeyen import sayısı...
+}
+
+pub struct Stats {
+    pub files_changed: u32,
+    pub files_analyzed: u32,
+    pub lines_added: u32,
+    pub lines_deleted: u32,
+    pub lines_cosmetic: u32,
+    pub lines_structural: u32,
+    pub lines_semantic: u32,
+    pub noise_ratio_percent: u8,          // (cosmetic + structural) / toplam, aşağı yuvarlanır
+    pub changes_by_category: CategoryCounts,
+    pub unresolved_dynamic_calls: u32,
+}
+
+pub struct RiskAssessment {
+    pub score: u8,                        // 0–100
+    pub band: RiskBand,                   // low | medium | high
+    pub breakdown: Vec<RiskTerm>,         // Her puan kaleminin açıklaması
+}
+
+pub struct NonAstFile {
+    pub path: String,
+    pub reason: NonAstReason,             // unsupported_language | excluded | too_large | binary
+                                          // | non_utf8 | node_limit | parse_errors
+    pub lines_added: u32,
+    pub lines_deleted: u32,
+}
+```
+
+JSON'da enum değerleri `snake_case` yazılır (ör. `"category": "breaking_api"`). Şemada geriye uyumsuz her değişiklik `schema_version`'ı artırır.
+
+---
+
+## 6. Çekirdek Algoritmalar
+
+### 6.1. Dosya Politikası ve Ön İşleme
+
+Her değişen dosya için sırasıyla:
+
+1. **Hariç tutma (yol):** Varsayılan liste + `analysis.exclude`:
+   - Kilit dosyaları: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `uv.lock`
+   - Üretilmiş/minify: `*.min.js`, `*.min.css`, `*.map`, `*.pb.go`, `*_pb2.py`, `*_pb2_grpc.py`
+   - Dizinler: `node_modules/`, `dist/`, `build/`, `vendor/`, `.venv/`, `__generated__/`
+   - `.gitattributes` içinde `linguist-generated` veya `linguist-vendored` işaretli yollar
+2. **Boyut:** `> analysis.max_file_bytes` (varsayılan 1 MiB) → `too_large`.
+3. **Binary:** İlk 8000 baytta NUL baytı → `binary` (git ile aynı kural).
+4. **Üretilmiş içerik:** İlk 5 satırda `@generated` işareti → `excluded`.
+5. **Kodlama:** Başta UTF-8 BOM varsa atılır; geçersiz UTF-8 → `non_utf8`.
+6. **Dil seçimi (uzantıya göre):**
+
+| Uzantı | Gramer |
+| :--- | :--- |
+| `.ts`, `.mts`, `.cts`, `.d.ts` | `tree-sitter-typescript` → `LANGUAGE_TYPESCRIPT` |
+| `.tsx` | `tree-sitter-typescript` → `LANGUAGE_TSX` |
+| `.js`, `.jsx`, `.mjs`, `.cjs` | `tree-sitter-javascript` |
+| `.py`, `.pyi` | `tree-sitter-python` |
+
+Eşleşmeyenler → `unsupported_language`. Bu adımlardan elenen dosyalar sessizce atlanmaz; raporun "AST dışı dosyalar" bölümünde satır istatistikleriyle listelenir.
+
+7. **Parse hataları:** Tree-sitter hata toleranslıdır ve `ERROR`/`MISSING` düğümleri üretir. Hata düğümleri toplam düğümlerin %5'ini aşarsa veya değişen bir sembolün içindeyse dosya `parse_errors` nedeniyle satır bazlı özete düşer; aksi halde analiz sürer ve bir uyarı eklenir.
+8. **Düğüm limiti:** IR düğüm sayısı `analysis.max_nodes`'u (varsayılan 50.000) aşan dosyalar diff için satır bazlı özete düşer (`node_limit`), çağrı grafiği indekslemesine yine dahil edilir.
+
+> **Zaman sınırı yoktur.** Süre tabanlı kesmeler makineden makineye farklı çıktı üretir ve determinizmi bozar; yalnızca bayt ve düğüm sayısı limitleri kullanılır.
+
+### 6.2. IR İnşası ve Eşdeğer Yazım Kanonikleştirme
+
+IR, tree-sitter ağacı üzerinde ön-sıra (pre-order) yürüyüşle kurulur. Her düğüme `LanguageAdapter::treatment` uygulanır:
+
+**a) `Trivia` — hash dışı kozmetik kanal**
+- Tüm yorumlar.
+- Python docstring'leri: modülün, sınıfın veya fonksiyonun gövdesindeki **ilk** ifade, tek başına bir string literal ise (`expression_statement > string`). Docstring Python'da string ifadesidir, yorum değildir; bu kural olmadan docstring değişikliği yanlışlıkla `Behavioral` sayılırdı.
+
+**b) `Drop` — anlamsız ayraçlar**
+- Anonim ayraç token'ları: `,` `;` `(` `)` `[` `]` `{` `}` ve dile göre benzerleri. Yapı bilgisi zaten ebeveyn düğümün türünde (`arguments`, `array`, `object`, `tuple`...) taşındığı için bu token'ları atmak güvenlidir. Böylece trailing comma ve noktalı virgül/ASI farkları kendiliğinden yok olur.
+- **Operatörler ve anahtar kelimeler atılmaz** (`+`, `===`, `!`, `?.`, `async`, `static`, `await`...): anlam taşırlar.
+
+**c) `Unwrap` — gereksiz gruplama parantezleri**
+- `parenthesized_expression` her zaman tek çocuğuyla değiştirilir. **Öncelik analizi gerekmez**, çünkü ağacın şekli önceliği zaten kodlar: `(a + b) * c` ile `a + b * c` farklı ağaç şekli üretir, `(a * b) + c` ile `a * b + c` aynı şekli üretir.
+- **İstisna (TS/JS):** İçteki ifade optional chain (`?.`) içeriyorsa ve parantez bir üye erişimi veya çağrının nesnesiyse parantez korunur. `(a?.b).c` ile `a?.b.c` semantik olarak farklıdır (short-circuit kapsamı).
+
+**d) `Atomic` — literal'ler tek yaprağa indirgenir**
+
+Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_sequence`, `string_start`... çocukları vardır). Bu yüzden kanonikleştirme yaprak token'ları üzerinde değil, literal düğümünün tamamı üzerinde yapılır:
+
+| Literal | Kanonik biçim kuralı |
+| :--- | :--- |
+| TS/JS string (`'..'`, `".."`) | Kaçış dizileri (`\'`, `\"`, `\n`, `\xHH`, `\uHHHH`, `\u{H..}`, satır devamı) çözülür; tek kanonik biçimde yeniden kodlanır. Geçersiz kaçışta ham metin. |
+| TS/JS template literal | v1'de normalize edilmez (yapısal kalır). |
+| TS/JS sayı | Tüm JS sayıları IEEE-754 `f64` olduğundan: `0x/0o/0b`, `_` ayraçları ve üs gösterimi çözülür, değer `f64`'e çevrilip Rust'ın en kısa geri-dönüşümlü gösterimiyle yazılır (`0xFF`, `255`, `2.55e2` → `255`). Eski stil sekizlik (`017`) ham kalır. BigInt (`10n`) ayrı tutulur: rakamlar normalize edilir, `n` korunur. |
+| Python string | Önek ayrıştırılır (büyük/küçük harf duyarsız: `r`, `b`, `u`, `f`, `rb`, `br`...). `u` önemsizdir ve atılır; **`b` korunur** (`b'x'` bytes'tır, `'x'` str'dir). Tek/üçlü tırnak farkı yok sayılır; `r` yoksa kaçışlar çözülür. f-string'ler atomik değildir (interpolasyon içerir); yalnızca tırnak token'ları kanonikleştirilir. |
+| Python sayı | **Tip korunur:** tamsayılar (`0x`, `0o`, `0b`, `_`, harf büyüklüğü) ondalığa çevrilir ve `int:` önekiyle etiketlenir (taşmada `_`'sız küçük harf ham metin); float'lar `f64` en kısa gösterimiyle `float:` önekiyle; sanal sayılar `complex:` önekiyle. Böylece `1` ≠ `1.0` kalır, `1_000` = `1000` ve `0xFF` = `255` olur. |
+| Regex | Ham metin. |
+
+**e) Yapısal eşdeğerlikler (sentetik normalizasyon)**
+
+| Durum | Kural |
+| :--- | :--- |
+| TS/JS ok fonksiyonu tek parametre: `x => x` vs `(x) => x` | Parantezsiz parametre, gramere uygun sentetik `formal_parameters` sarmalayıcısıyla hash'lenir. |
+| TS/JS tırnaklı nesne anahtarı: `{'a': 1}` vs `{a: 1}` | Değeri geçerli bir tanımlayıcı olan string anahtar `property_identifier` olarak etiketlenir. |
+| Python `return 1, 2` vs `return (1, 2)` | `expression_list` türü `tuple` takma adıyla hash'lenir (`canonical_kind`). |
+| İsimli import listesi sırası: `import { b, a }`, `from m import b, a` | Belirtici (specifier) çocukları hash'e göre sıralanır (sırasız küme olarak ele alınır). |
+
+> **Sınır:** Bu kurallar Prettier ve Black'in yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier/Black çıktılarından oluşan bir test korpusu ile ölçülür (§12).
+
+### 6.3. Merkle Hash
+
+`subtree_hash` yapraklardan köke (bottom-up) `blake3` ile hesaplanır. Belirsizliği önlemek için alanlar **uzunluk önekli** ve düğüm tipi **etiketli** kodlanır:
+
+```text
+yaprak:   H = blake3( 0x00 || u32_le(len(kind)) || kind || u32_le(len(label)) || label )
+iç düğüm: H = blake3( 0x01 || u32_le(len(kind)) || kind || u32_le(n) || H(child_0) || ... || H(child_{n-1}) )
+```
+
+- `kind` olarak `canonical_kind` **metni** kullanılır, sayısal `kind_id` değil: aynı aileden farklı gramerler (TS, TSX, JS) farklı `kind_id`'lere sahiptir ve `.ts` → `.tsx` taşımalarının eşleşebilmesi gerekir.
+- `Trivia` ve `Drop` düğümleri hash'e girmez; `Unwrap` düğümünün yerine çocuğu girer; `Atomic` düğüm kanonik etiketli bir yaprak olarak girer.
+- Sembol adları (tanımlayıcılar) hash'e dahildir; yeniden adlandırma hash'i değiştirir ve bottom-up eşleme ile yakalanır (§6.4).
+
+**Sonuç:** Bir fonksiyon 200 satır aşağı taşınırsa, tek satırdan beş satıra bölünürse, yorumları değişirse, tırnak stili veya trailing comma'ları değişirse alt ağaç hash'i aynı kalır.
+
+### 6.4. Ağaç Eşleme (4 Faz)
+
+Eşleme, GumTree algoritmasının uyarlanmış halidir. Dosya çiftleri şöyle oluşur: değişen dosya → (base, head); git rename'i → (eski yol, yeni yol) **tek dosya çifti** olarak; eklenen dosya → (boş, head); silinen dosya → (base, boş).
+
+**Faz A — Dosya içi Top-Down (izomorfik alt ağaçlar):**
+- Her iki ağacın düğümleri `height`'e göre öncelik kuyruğuna alınır; en yüksekten başlanarak `subtree_hash`'i eşit olan ve `height >= min_height` (varsayılan 2) alt ağaçlar eşlenir; eşlenen alt ağacın tüm torunları da eşlenir.
+- Aynı hash birden fazla adayda varsa aday çiftler bekletilir ve sonunda ebeveyn Dice benzerliğine göre, eşitlikte ön-sıra indeks farkının en küçüğüne göre (deterministik) seçilir.
+
+**Faz B — PR geneli birebir taşıma (`CrossFileMoved`):**
+- Faz A'dan sonra eşleşmemiş kalan **maksimal** tanım alt ağaçları (`FunctionDef`, `MethodDef`, `ClassOrStructDef`, `InterfaceOrTraitDef`, `TypeAliasDef`; atası da havuzda olanlar hariç) iki havuzda toplanır: `GlobalDeleted` ve `GlobalInserted`.
+- Farklı dosyalardaki `subtree_hash`'i birebir eşit çiftler 1:1 eşlenir. Aynı hash'e birden fazla aday varsa önce aynı ada, sonra (yol, satır) sırasına göre seçilir.
+- Bu faz bottom-up'tan **önce** çalışır; böylece başka dosyaya taşınmış bir fonksiyon, eski dosyasında benzer yapıdaki ilgisiz bir fonksiyonla yanlışlıkla eşlenmez.
+
+**Faz C — Dosya içi Bottom-Up + Recovery:**
+- Eski ağaç son-sıra (post-order) gezilir. Eşlenmemiş, en az bir torunu eşlenmiş her `u` için aday `v`'ler: yeni ağaçta eşlenmemiş, **aynı `canonical_kind`'a sahip** düğümler. Skor:
+
+$$\text{Dice}(u, v) = \frac{2 \cdot |\{(x, y) \in M : x \in \text{desc}(u),\ y \in \text{desc}(v)\}|}{|\text{desc}(u)| + |\text{desc}(v)|}$$
+
+- `Dice >= 0.5` olan en yüksek skorlu aday eşlenir. **Tanım düğümleri için ek kısıt:** sembol adları farklıysa eşik `0.75`'tir (yeniden adlandırma tespiti; daha düşük benzerlikte iki ayrı fonksiyon sayılır). Kökler her zaman eşlenir.
+- **Recovery:** Eşlenen her `(u, v)` çifti için eşlenmemiş çocuklar üç geçişte, sırayla, en uzun ortak altdizi (LCS) ile eşlenir: (1) aynı `subtree_hash`, (2) aynı `canonical_kind` + aynı `label`, (3) aynı `canonical_kind`. Bu adım olmadan `>` → `>=` veya `foo` → `bar` gibi yaprak değişiklikleri `Updated` yerine silme+ekleme olarak görünürdü.
+
+**Faz D — PR geneli benzerlik tabanlı taşıma (`CrossFileMovedAndUpdated`):**
+- Faz C'den sonra havuzlarda kalan tanımlar için Dice **kullanılamaz**: farklı dosyalardaki iki alt ağacın torunları hiç eşlenmemiştir, skor her zaman 0 olur. Bunun yerine eşleme gerektirmeyen **hash çantası benzerliği** kullanılır:
+
+$$\text{BagSim}(u, v) = \frac{2 \cdot |B(u) \cap B(v)|}{|B(u)| + |B(v)|}$$
+
+  Burada `B(x)`, `x`'in `height >= 2` olan torunlarının `subtree_hash` çoklu kümesidir (multiset kesişimi).
+- Aday kabul kuralları (aynı rol ailesi şartıyla): (a) **aynı ad**, bu ad her iki havuzda **tek** ve `BagSim >= 0.3`; veya (b) `BagSim >= 0.75`. `__init__`, `constructor`, `render`, `main` gibi yaygın adların çoklu adaylı olduğu durumlarda kural (a) uygulanmaz.
+- Çiftler skora göre azalan, eşitlikte (eski yol, eski satır, yeni yol, yeni satır) sırasıyla 1:1 açgözlü (greedy) eşlenir. Kabul edilen her çift için iki alt ağaç arasında Faz A + Faz C çalıştırılarak iç aksiyonlar elde edilir.
+
+### 6.5. Düğüm Aksiyonları
+
+Eşleme `M` üzerinden düğüm seviyesinde aksiyonlar türetilir:
+
+- **Deleted:** Eski ağaçta eşlenmemiş düğüm. **Inserted:** Yeni ağaçta eşlenmemiş düğüm.
+- **Updated:** Eşlenmiş yaprak/atomik düğüm çiftinin `label`'ı farklı.
+- **Moved:** Eşlenmiş `(u, v)` için `parent(u)` ile `parent(v)` birbirine eşlenmemişse **veya** `v`, eşlenmiş kardeşlerinin LCS'inde yer almıyorsa (sıra değişikliği).
+- **CrossFileMoved:** Faz B/D'de eşlenmiş tanım kökleri.
+
+> **Satır kayması taşıma değildir.** Bir dosyanın üstüne fonksiyon eklenince alttaki tüm fonksiyonların satır numaraları değişir ama kardeşler arasındaki göreli sıraları korunur; LCS kuralı sayesinde bunlar `Moved` raporlanmaz.
+
+### 6.6. Sembol Seviyesine Toplama (Aggregation)
+
+GumTree bir PR için yüzlerce düğüm aksiyonu üretir; rapor sembol bazlıdır. Toplama kuralları:
+
+1. Her düğüm aksiyonu, kendisini içeren **en içteki tanıma** atanır (eşlenmiş çiftlerde eski ve yeni taraf aynı tanım çiftidir). Hiçbir tanımın içinde olmayan aksiyonlar dosyanın `<module>` sözde sembolüne atanır.
+2. İç içe tanımlar: bir metodun içindeki aksiyon metoda aittir; sınıfa yalnızca hiçbir metodun içinde olmayan aksiyonlar (alan tanımları, kalıtım listesi, dekoratörler) atanır.
+3. Her tanım çifti / tekil tanım için bir `SemanticChange` üretilir:
+
+| Durum | `action` |
+| :--- | :--- |
+| Yalnızca eskide var | `Deleted` |
+| Yalnızca yenide var | `Inserted` |
+| Ad farklı | `Renamed` (iç değişiklik de varsa kategori onlara göre yükselir) |
+| Farklı dosyaya eşlendi, hash eşit / farklı | `CrossFileMoved` / `CrossFileMovedAndUpdated` |
+| Tanım düğümü `Moved`, hash eşit / farklı | `Moved` / `MovedAndUpdated` |
+| Hash farklı | `Updated` |
+| Hash eşit ama ham metin farklı (yorum, biçim, docstring) | `Updated` (kategori `Cosmetic`) |
+| Hash ve ham metin eşit, taşınmamış | Değişiklik üretilmez |
+
+4. Taşınan bir sınıfın değişmemiş metotları ayrıca raporlanmaz.
+5. Her düğüm aksiyonu, düğümün veya en yakın atasının rolüne göre bir `Evidence` kaydına dönüşür (ör. `ControlFlow`'un `condition` alanındaki değişiklik → `ConditionChanged`). Kanıtlar satır bazında birleştirilir ve değişiklik başına en fazla 20 tanesi tutulur.
+6. **Kararlı kimlik:** `id = hex(blake3(category | action | old_file_path | file_path | old_symbol | symbol | ordinal))[..16]`. Satır numaraları kimliğe dahil edilmez; böylece aynı değişiklik sonraki commit'lerde satırı kaysa bile aynı kimliği korur (SARIF `partialFingerprints` ve annotation tekilleştirme için).
+
+### 6.7. Sınıflandırma Karar Matrisi
+
+Bir değişikliğin kategorisi, kendisine uyan tüm kuralların **maksimumudur**.
+
+| Tespit edilen durum | Kategori | Varsayılan PR görünümü |
+| :--- | :--- | :--- |
+| Hash eşit, yalnızca ham metin farklı: girinti, satır kırma, yorum, docstring, tırnak, trailing comma, gereksiz parantez, sayı yazımı | `Cosmetic` | Gizli (yalnızca istatistikte) |
+| Yalnızca import bildirimlerinin veya isimli import belirteçlerinin sırası değişti | `Cosmetic` | Gizli |
+| Yan etkili bir import'un (`import "./polyfill"`) diğer import'lara göre sırası değişti | `Structural` | Detay bölümünde not |
+| Tanım dosya içinde taşındı, hash eşit | `Structural` | Tek satır: `Moved: L12 → L98` |
+| Tanım başka dosyaya taşındı, hash eşit; export değil **veya** eski yoldan import eden kalmadı **veya** eski dosya yeniden export ediyor | `Structural` | Tek satır: `CrossFileMoved: utils.ts → pricing.ts` |
+| Yalnızca yerel yeniden adlandırma (kurallar aşağıda) | `Structural` | Detay bölümünde |
+| Export edilmeyen tanımda yalnızca tip annotation'ı değişti | `Structural` | Detay bölümünde |
+| Export edilmeyen tanım silindi ve head'de ona referans kalmadı | `Structural` ("ölü kod temizliği") | Detay bölümünde |
+| Koşul, operatör, çağrı, literal, `return`/`throw`, default parametre değeri değişti; ifade eklendi/silindi | `Behavioral` | Öncelikli inceleme listesi |
+| Yeni tanım eklendi (`Inserted`) | `Behavioral` | Öncelikli inceleme listesi |
+| Taşınırken (dosya içi/dışı) gövde değişti | `max(Structural, iç değişikliklerin kategorisi)` | İç değişikliğe göre |
+| Python modül seviyesi kodu değişti (import anında çalışır) | `Behavioral` | Öncelikli inceleme listesi |
+| Export edilmeyen tanım silindi ama head'de hâlâ referans var | `Behavioral` + `DanglingReference` kanıtı | Öncelikli liste + annotation |
+| Export edilen tanım silindi, yeniden adlandırıldı veya export'u kaldırıldı | `BreakingApi` | Kırmızı uyarı + annotation |
+| Export edilen tanımın imzası uyumsuz değişti (§6.8) | `BreakingApi` | Kırmızı uyarı + annotation |
+| Export edilen tanım başka dosyaya taşındı, eski yoldan import eden var ve re-export yok | `BreakingApi` | Kırmızı uyarı + sarkan referanslarda annotation |
+| Export edilen arayüz/tipten üye silindi, üye tipi değişti veya opsiyonel üye zorunlu oldu | `BreakingApi` | Kırmızı uyarı |
+
+**"Export edilen" tanımı:**
+- **TS/JS:** `export function/class/const/interface/type`, `export default`, `export { a, b as c }` listeleri (aynı dosyadaki tanımlara çözümlenir), `export * from` / `export { x } from` re-export'ları, CommonJS `module.exports = ...` / `exports.x = ...` (en iyi çaba).
+- **Python:** Modülde `__all__` varsa yalnızca onda listelenen adlar; yoksa `_` ile başlamayan modül seviyesi adlar. Export edilen sınıfların `_` ile başlamayan metotları ve dunder metotları (`__init__`, `__call__`...) da dışa açık API'dir.
+
+**Yerel yeniden adlandırma kuralı:** Bir tanımın içindeki tüm `Updated` aksiyonları tanımlayıcı → tanımlayıcı ise ve: (1) eski → yeni ad eşlemesi tutarlı ve birebir (bijektif) ise, (2) her eski ad tanımın içinde bağlanmışsa (parametre; `let/const/var`; Python atama hedefi, `for` hedefi, `except ... as`, comprehension değişkeni), (3) yeni ad eski tanımda başka bir bağlama için kullanılmıyorsa → `LocalRename` kanıtıyla `Structural`. **Parametre adı istisnası:** TS/JS'de parametre adları API'nin parçası değildir (Structural); Python'da export edilen bir fonksiyonun konumsal-yalnız (`/` öncesi) olmayan bir parametresinin adı değişirse keyword argüman kullanan çağırıcılar kırılır → `BreakingApi`.
+
+### 6.8. İmza Uyumluluk Kuralları (export edilen fonksiyon ve metotlar)
+
+| Eski → yeni | Sonuç |
+| :--- | :--- |
+| Herhangi bir konuma **zorunlu** parametre eklendi | Kırar |
+| Parametre silindi (yeni imzada onu yutacak `Rest`/`KeywordRest` yoksa) | Kırar |
+| Konumsal parametrelerin sırası değişti | Kırar |
+| Opsiyonel parametre zorunlu oldu | Kırar |
+| TS parametre tipi değişti (varyans analizi yapılmaz; ihtiyatlı) | Kırar (kanıtta "uyumluluk analiz edilmedi" notu) |
+| TS açık dönüş tipi değişti | Kırar |
+| Senkron → `async` veya generator (ya da tersi) | Kırar |
+| Python: parametre türü değişti (konumsal → keyword-only vb.) | Kırar |
+| Python: konumsal-yalnız olmayan parametrenin adı değişti | Kırar |
+| **Sona** opsiyonel/default değerli parametre eklendi | Kırmaz |
+| Zorunlu parametre opsiyonel oldu | Kırmaz |
+| `Rest` / `KeywordRest` parametresi eklendi | Kırmaz |
+| TS parametre adı değişti | Kırmaz |
+| Yalnızca gövde değişti | Kırmaz (gövdeye göre `Behavioral` olabilir) |
+
+Export edilen sınıflarda: public metot silinmesi/yeniden adlandırılması ve public metot ile constructor imzalarına yukarıdaki kuralların uygulanması. Private üyeler (`#x`, `private`, Python `_x`) hariçtir.
+
+### 6.9. Satır Atfı ve Gürültü Oranı
+
+PR yorumundaki "480 değişen satırın %79'u kozmetik/taşıma" istatistiği şöyle hesaplanır:
+
+1. AST ile analiz edilen her dosya için base ve head içerikleri arasında satır diff'i alınır (`similar` crate, Myers; deterministik).
+2. Her eklenen satır (head satır no) ve silinen satır (base satır no):
+   - Kozmetik olmayan bir düğüm aksiyonunun (`Inserted`, `Deleted`, `Updated` ve iç `Behavioral`/`BreakingApi` kanıtları) span'iyle kesişiyorsa → **semantik**;
+   - değilse, taşınan veya yeniden adlandırılan bir düğümün span'iyle kesişiyorsa → **yapısal**;
+   - değilse → **kozmetik**.
+3. `noise_ratio_percent = floor(100 × (kozmetik + yapısal) / toplam)`.
+
+Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bir fonksiyonda yalnızca koşul satırı semantik sayılır.
+
+---
+
+## 7. Çağrı Grafiği ve Etki Alanı (Blast Radius)
+
+### 7.1. İndeksleme
+
+- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz.
+- Her dosyadan `SymbolDef` ve `SymbolReference` listeleri `rayon` ile paralel çıkarılır (`parallel` özelliği). Değişmemiş dosyalar bir kez parse edilir; değişen dosyalar için diff aşamasında üretilen head arenası yeniden kullanılır.
+
+**Graf:** `petgraph::DiGraph<SymbolKey, EdgeConfidence>`. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer olarak kullanır)" demektir.
+
+- Düğümler nitelikli adlarla tekilleşir: aynı dosyadaki `A.render` ve `B.render` ayrı düğümlerdir.
+- Her dosyanın bir `<module>` düğümü vardır (modül seviyesi çağrılar ve route kayıtları buradan çıkar).
+- TS overload imzaları (`function_signature`) tek düğümde birleştirilir; isimsiz `export default` ifadesi `default` adını alır.
+- Aynı çift arasındaki birden çok referans tek kenara indirgenir; en yüksek güven tutulur.
+
+### 7.2. Modül Çözümleme
+
+**TypeScript / JavaScript**
+1. Göreli belirteçler (`./`, `../`): sırasıyla tam yol; `.ts .tsx .d.ts .js .jsx .mjs .cjs .mts .cts` uzantıları; `/index.(ts|tsx|js|jsx)`. Belirteç `.js/.mjs/.cjs/.jsx` ile bitiyorsa TS karşılığı (`.ts/.mts/.cts/.tsx`) da denenir (ESM TypeScript kalıbı).
+2. Göreli olmayan belirteçler: `tsconfig.json`/`jsconfig.json` içindeki `compilerOptions.baseUrl` ve `paths` (JSONC: yorum ve trailing comma toleranslı; repo içi `extends` zinciri izlenir). Çözülemezse harici paket kabul edilir (kenar yok).
+3. Barrel re-export'ları (`export * from`, `export { x } from`) en fazla 5 seviye izlenir.
+4. CommonJS `require("./x")` en iyi çabayla `Namespace` import olarak ele alınır.
+
+**Python**
+1. Kaynak kökleri: `python.source_roots` (varsayılan: repo kökü ve varsa `src/`).
+2. `from .mod import x` dosyanın paketine göre; `from pkg.mod import x` → `<kök>/pkg/mod.py` veya `<kök>/pkg/mod/__init__.py`.
+3. `from pkg import mod` belirsizdir (`mod` alt modül veya `__init__.py`'deki bir ad olabilir); önce alt modül, sonra ad denenir.
+4. `import pkg.mod as m` ardından `m.f()` → nitelikli çağrı olarak çözümlenir.
+5. `__init__.py` üzerinden yeniden dışa açılan adlar barrel gibi izlenir.
+
+### 7.3. Kenar Çözümleme ve Güven Seviyeleri
+
+| Referans biçimi | Çözümleme | Güven |
+| :--- | :--- | :--- |
+| `foo()`, `new Foo()`, `<Foo/>`, `@foo`, değer olarak `foo` — aynı dosyada tek tanım | Aynı dosya | `Exact` |
+| Aynı biçimler — `foo` açık bir import ile bağlanmış ve hedef dosyada tanım bulundu | Doğrudan import | `Exact` |
+| `ns.foo()` — `ns` namespace/modül import'u | Doğrudan import | `Exact` |
+| `this.foo()` / `self.foo()` — çevreleyen sınıfta `foo` var | Aynı dosya | `Exact` |
+| Import bir barrel re-export zinciri üzerinden çözüldü | Dolaylı | `SameModule` |
+| `this.foo()` / `self.foo()` — `foo` çözümlenmiş bir üst sınıfta | Kalıtım | `SameModule` |
+| Import yolu çözülemedi (alias vb.) ama belirtecin işaret ettiği dizinde tek bir `foo` tanımı var | Geri düşüş | `SameModule` |
+| `obj.foo()` — `obj`'nin tipi bilinmiyor | Repo genelinde `foo` adlı metotlar | `Heuristic` |
+| Niteliksiz `foo()`, yukarıdakilerle çözülemedi, repo genelinde birden çok `foo` | Ad eşleşmesi | `Heuristic` |
+
+**Heuristic patlaması koruması:** Aday sayısı `graph.heuristic_candidate_limit`'i (varsayılan 5) aşan veya ad stoplist'inde olan (`get`, `set`, `map`, `filter`, `push`, `then`, `catch`, `toString`, `append`, `update`, `__init__`... + `graph.stoplist_extra`) dinamik çağrılar için kenar oluşturulmaz; sayıları `stats.unresolved_dynamic_calls`'a eklenir.
+
+> TS/JS ve Python'da bir dosyadaki fonksiyon, başka bir dosyadan import edilmeden çağrılamaz. Bu yüzden `SameModule`, taslaktaki "aynı klasörde ad eşleşmesi" anlamında değil, "dolaylı yolla çözümlenmiş" anlamında kullanılır. Go/Java gibi paket kapsamlı dillerde (Faz 2 dilleri) paket içi çözümleme de `SameModule` olacaktır.
+
+### 7.4. Silinen Semboller: Hayalet Düğüm ve Sarkan Referans
+
+Graf head ağacından kurulur; ancak silinen, yeniden adlandırılan veya başka dosyaya taşınan bir sembolün head'de tanımı yoktur. Bu yüzden:
+
+1. Böyle her değişiklik için eski anahtarla `(old_file_path, old_symbol)` bir **hayalet düğüm** eklenir.
+2. Head'deki referanslar, head sembol tablosunda çözülemezse base sembol tablosuna karşı da çözülür; hayalet düğüme çözülen her referans bir **sarkan referanstır** ve hayalet düğüme gelen kenar olarak eklenir.
+3. Sarkan referanslar, kırılmanın kesin kanıtıdır: ilgili değişikliğe `DanglingReference` kanıtı eklenir ve her referans konumuna `failure` annotation'ı basılır (§10.5).
+4. Importları güncellenmiş çağırıcılar ise yeni düğümün (taşınan veya yeniden adlandırılan sembol) normal çağırıcılarıdır.
+
+### 7.5. Reverse BFS ve Güven Yayılımı
+
+- **Tohumlar:** Kategorisi `Behavioral` veya `BreakingApi` olan ve bir sembolü olan değişiklikler (silinmiş/taşınmış/yeniden adlandırılmışlar için hayalet düğüm).
+- Gelen kenarlar (`Direction::Incoming`) üzerinde katmanlı BFS; maksimum derinlik `graph.max_depth` (varsayılan 5).
+- Her düğüm için **ilk ulaşılan katman** (en küçük hop) kaydedilir; aynı katmana birden fazla yoldan ulaşılıyorsa en yüksek zincir güveni, o da eşitse sözlük sırasında en küçük çağrı zinciri seçilir (deterministik).
+- Zincir güveni = zincirdeki kenarların `min()`'i.
+- Sonuçlar "Kesin etkilenenler" (`Exact`/`SameModule`) ve "Olası etkilenenler" (`Heuristic`) olarak ayrılır; test dosyaları ayrıca "Etkilenen testler" olarak listelenir.
+
+### 7.6. Giriş Noktaları ve Test Dosyaları
+
+**Test dosyası kalıpları (varsayılan, `tests.patterns` ile değiştirilebilir):** `**/*.test.{ts,tsx,js,jsx,mjs,cjs}`, `**/*.spec.{ts,tsx,js,jsx,mjs,cjs}`, `**/__tests__/**`, `**/test_*.py`, `**/*_test.py`, `**/tests/**`, `**/conftest.py`.
+
+**Giriş noktası kuralları:**
+
+| Tür | Varsayılan tespit kuralı |
+| :--- | :--- |
+| `HttpRoute` | Python dekoratörleri: `@<x>.get/post/put/patch/delete/route/api_route` (Flask, FastAPI, blueprint/router). TS/JS: `<app\|router\|server>.<get\|post\|put\|patch\|delete\|all\|use\|route>(yol, handler)` çağrısında değer olarak geçilen handler. Next.js: `app/**/route.(ts\|js)` dosyalarında export edilen `GET/POST/PUT/PATCH/DELETE`; `pages/api/**` default export'u. |
+| `Main` | Python: `if __name__ == "__main__":` bloğunu içeren dosyanın `<module>`'ü; `main` adlı modül seviyesi fonksiyon. TS/JS: `package.json` `bin` dosyalarının `<module>`'ü. |
+| `ScheduledJob` | `@<x>.task`, `@shared_task`, `cron.schedule(ifade, handler)`. |
+| `PublicPackageExport` | Paket giriş dosyalarının export'ları: `package.json` `main`/`module`/`exports` (kaynak dosyaya çözümlenmiş), Python üst düzey paketin `__init__.py`'si. **Her modülün her export'u giriş noktası değildir**; aksi halde kütüphanelerde risk skoru her PR'da 100'e doyardı. |
+| `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
+
+### 7.7. Deterministik Risk Skoru (0–100)
+
+Tüm hesap **tamsayı aritmetiğiyle** yapılır (platformlar arası kayan nokta farkı olmaz).
+
+1. **Değişiklik puanı:** her `BreakingApi` değişikliği **+25**, her `Behavioral` değişikliği **+8**.
+2. **Çağırıcı puanı:** Tüm tohumların etki alanlarındaki etkilenen semboller **global olarak tekilleştirilir** (bir sembol birden çok değişiklikten etkileniyorsa en küçük hop ve en yüksek güvenle **bir kez** sayılır). **Test dosyalarındaki semboller puan almaz.**
+
+   | | `Exact` / `SameModule` | `Heuristic` |
+   | :--- | :---: | :---: |
+   | hop = 1 | +4 | +2 |
+   | hop ≥ 2 | +2 | +1 |
+
+3. **Giriş noktası puanı:** Etkilenen (veya doğrudan değişen) her tekil giriş noktası **+10**.
+4. **Test kapsamı çarpanı:** Her tohumun etki alanında en az bir test dosyası varsa (veya PR'da değişen bir test dosyası tohuma doğrudan referans veriyorsa) `skor = floor(ham × 85 / 100)`.
+5. `skor = min(100, skor)`.
+
+**Risk bantları:** 0–29 **Düşük**, 30–69 **Orta**, 70–100 **Yüksek**.
+
+**Örnek:** 1 `BreakingApi` + 2 `Behavioral` → 25 + 16 = 41. Tekil etkilenenler: 3 kesin hop-1 (12), 1 olası hop-1 (2), 4 kesin hop≥2 (8), 1 giriş noktası (10) → ham 73. Tüm tohumlar testle kapsanmış → ⌊73 × 85 / 100⌋ = **62/100 — Orta Risk**. Rapor `breakdown` alanında her kalemi gösterir.
+
+---
+
+## 8. Çoklu Dil Desteği Stratejisi
+
+- **Faz 1 dilleri:** TypeScript/TSX/JavaScript (`tree-sitter-typescript` iki dil + `tree-sitter-javascript`; düğüm türleri büyük ölçüde ortak olduğundan tek adaptör ailesi) ve Python (`tree-sitter-python`).
+- **Faz 2 genişleme dilleri:** Rust, Go, Java. Paket kapsamlı dillerde (Go, Java) aynı paket içi çözümleme `SameModule`'dür.
+- **Tree-sitter sürüm uyumu:** Gramer crate'leri, çekirdek `tree-sitter` crate'inin desteklediği ABI aralığında olmalıdır; sürümler workspace'te birlikte sabitlenir ve bir smoke test her gramerin yüklendiğini doğrular.
+- **AST dışı dosyalar:** Markdown, YAML, JSON ve desteklenmeyen diller sessizce atlanmaz; raporda "AST dışı dosyalar" bölümünde satır istatistikleriyle şeffaf biçimde listelenir.
+
+**TS/JS tanım biçimleri (adaptör tarafından tanınması zorunlu):**
+`function_declaration`, `generator_function_declaration`, `class_declaration` + `method_definition`, `abstract_class_declaration`, `interface_declaration`, `type_alias_declaration`, `enum_declaration`, `lexical_declaration`/`variable_declaration` içinde değeri `arrow_function`/`function_expression`/`class` olan `variable_declarator` (ör. `export const Price = () => ...` — React bileşenlerinin büyük kısmı), değeri ok fonksiyonu olan sınıf alanları (`public_field_definition`/`field_definition`), `export_statement` sarmalayıcıları ve `export default`.
+
+**Python tanım biçimleri:** `function_definition`, `class_definition` ve bunları saran `decorated_definition` (dekoratörler tanımın parçasıdır; dekoratör değişikliği tanımın değişikliğidir ve giriş noktası tespitinde kullanılır).
+
+---
+
+## 9. CLI ve Konfigürasyon
+
+### 9.1. Komutlar
+
+```text
+blastree analyze [--repo <yol>] [--base <rev>] [--head <rev> | --working-tree]
+                 [--format terminal|json|markdown|sarif] [--output <dosya>]
+                 [--out-json <dosya>] [--out-markdown <dosya>] [--out-sarif <dosya>]
+                 [--config <dosya>] [--fail-on-breaking] [--max-risk-score <0-100>]
+                 [--max-blast-depth <n>]
+
+blastree diff <eski-dosya> <yeni-dosya> [--format ...]    # İki dosya; çağrı grafiği yok
+
+blastree github [--event-path <yol>] [--token-env GITHUB_TOKEN] [analyze bayrakları]
+                                                          # Action modu: yorum + check run + annotation
+
+blastree --version
+```
+
+- `--base` varsayılanı: `origin/HEAD`'in işaret ettiği dal; yoksa `main`, o da yoksa `master`. Karşılaştırma her zaman `merge-base(base, head)` ile yapılır.
+- `--head` varsayılanı `HEAD`. `--working-tree`: head = çalışma dizininin mevcut hali (commit'lenmemiş ve `.gitignore`'da olmayan izlenmeyen dosyalar dahil).
+- `--format` stdout'a yazılan biçimdir (varsayılan `terminal`); `--out-*` bayrakları aynı çalıştırmada ek dosyalar üretir.
+
+### 9.2. Çıkış Kodları
+
+| Kod | Anlam |
+| :---: | :--- |
+| `0` | Analiz başarılı, etkin kapıların hiçbiri tetiklenmedi. |
+| `1` | Etkin bir kapı tetiklendi: `fail_on_breaking = true` iken `BreakingApi` bulundu **ve/veya** `max_risk_score` ayarlıyken `risk.score > max_risk_score`. İki kapı birbirinden bağımsızdır; ikisi de varsayılan olarak kapalıdır. |
+| `2` | Geçersiz argüman veya konfigürasyon, git okuma hatası ya da çalışma zamanı hatası. (`clap`'in argüman hatası kodu da 2'dir.) |
+
+### 9.3. Konfigürasyon Dosyası (`.blastree.toml`)
+
+Repo kökünde aranır (veya `--config`). Bilinmeyen anahtarlar hatadır (çıkış kodu 2).
+
+```toml
+[analysis]
+max_file_bytes = 1048576
+max_nodes = 50000
+exclude = ["**/generated/**"]     # Varsayılan hariç tutmalara eklenir
+default_excludes = true           # false: varsayılan listeyi kapat
+
+[graph]
+max_depth = 5
+heuristic_candidate_limit = 5
+stoplist_extra = ["handle"]
+
+[gates]
+fail_on_breaking = false
+max_risk_score = 85               # Belirtilmezse risk kapısı kapalı
+
+[tests]
+patterns = ["**/*.test.ts", "tests/**"]   # Belirtilirse varsayılanların yerine geçer
+
+[entry_points]
+files = ["src/server.ts"]
+decorators = ["app.route", "router.get"]
+call_patterns = ["app.get", "router.post"]
+
+[typescript]
+tsconfig = "tsconfig.json"
+
+[python]
+source_roots = [".", "src"]
+
+[report]
+show_cosmetic = false
+max_comment_chars = 60000
+```
+
+### 9.4. Öncelik Sırası
+
+CLI bayrağı > Action girdisi (ortam değişkeni olarak aktarılır) > `.blastree.toml` > yerleşik varsayılanlar.
+
+---
+
+## 10. GitHub Entegrasyonu ve Raporlama
+
+### 10.1. Kullanıcı Reposundaki Örnek Workflow
+
+```yaml
+name: Blastree
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+  security-events: write   # Yalnızca SARIF yüklenecekse
+
+jobs:
+  blastree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0          # merge-base hesabı için tüm geçmiş zorunlu
+      - uses: <owner>/blastree@v1
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          fail-on-breaking: "false"
+          max-risk-score: "85"
+          max-blast-depth: "4"
+          enable-annotations: "true"
+          sarif-output: "blastree.sarif"
+      - uses: github/codeql-action/upload-sarif@v4   # Opsiyonel
+        if: always()
+        with:
+          sarif_file: blastree.sarif
+```
+
+- SARIF yükleme ayrı bir adımdır; Blastree yalnızca dosyayı üretir. Private repolarda Code Scanning için GitHub Code Security (GHAS) lisansı gerekir.
+- `pull_request_target` **önerilmez**: PR kodunu yüksek yetkili token ile işlemek gereksiz risk doğurur.
+
+### 10.2. `action.yml` (Composite Action)
+
+- Action, **önceden derlenmiş** release binary'sini indiren bir composite action'dır: runner OS/mimarisine uygun arşivi GitHub Releases'ten indirir, SHA-256 doğrular ve `blastree github` çalıştırır.
+- Dockerfile tabanlı action kullanılmaz: `image: Dockerfile` her çalıştırmada Rust derlemesi (dakikalar) demektir ve yalnızca Linux runner'larda çalışır.
+- Release binary'leri: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`.
+- **Girdiler:** `github-token`, `fail-on-breaking`, `max-risk-score`, `max-blast-depth`, `enable-annotations`, `enable-comment`, `sarif-output`, `config`, `version`.
+- **Çıktılar:** `risk-score`, `risk-band`, `breaking-count`, `report-json`.
+
+### 10.3. Revizyonlar
+
+- `actions/checkout`, `pull_request` olayında PR'ın **merge commit'ini** çeker (`GITHUB_SHA` = merge commit). Bu yüzden head SHA olay dosyasından (`pull_request.head.sha`), base SHA `pull_request.base.sha`'dan alınır.
+- Analiz `merge-base(base.sha, head.sha)..head.sha` arasında yapılır. Base dalı PR açıldıktan sonra ilerlese bile o değişiklikler PR'da "geri alınmış" gibi görünmez.
+- Check run ve annotation'lar **head SHA**'ya bağlanır; satır numaraları head dosyalarına aittir.
+
+### 10.4. İdempotent PR Yorumu
+
+- Yorumun ilk satırı gizli işaretçidir: `<!-- blastree:report -->`.
+- PR yorumları sayfalı (`per_page=100`) listelenir; işaretçiyi içeren **ve** yazarı token kimliği olan (ör. `github-actions[bot]`) ilk yorum `PATCH` ile güncellenir; yoksa `POST` ile oluşturulur. Yazar kontrolü, işaretçiyi alıntılayan bir kullanıcı yorumunun ezilmesini önler.
+- GitHub yorum gövdesi 65.536 karakterle sınırlıdır. Rapor `report.max_comment_chars`'ı aşarsa bölümler öncelik sırasının tersine (kozmetik detaylar → yapısal detaylar → olası etkilenenler) kırpılır ve tam raporun job summary'de olduğu belirtilir.
+
+**Yorum yapısı:**
+1. **Üst özet:** Risk skoru ve bandı (`62/100 — Orta Risk`), gürültü oranı (`480 değişen satırın %79'u kozmetik/taşıma`), kategori sayıları.
+2. **Öncelikli inceleme listesi:** Yalnızca `BreakingApi` ve `Behavioral` değişiklikler; her biri `https://github.com/{owner}/{repo}/blob/{head_sha}/{yol}#L{a}-L{b}` bağlantısıyla.
+3. **Etki alanı tablosu:** Değişen sembol | kesin etkilenenler | olası etkilenenler | giriş noktaları | etkilenen testler | örnek çağrı zinciri.
+4. **Sarkan referanslar:** Silinen/taşınan sembolleri hâlâ kullanan konumlar.
+5. **Katlanabilir detaylar (`<details>`):** Taşımalar (`Moved`, `CrossFileMoved`), yapısal değişiklikler, kozmetik özet, AST dışı dosyalar, uyarılar.
+
+### 10.5. Check Run, Annotation ve SARIF Eşleme Tablosu
+
+Taslakta §5.3 ile §7.3 arasında çelişki vardı (biri her `Behavioral`'a annotation diyor, diğeri yalnızca ≥3 çağırıcılılara). Tek ve bağlayıcı tablo:
+
+| Durum | Check annotation | SARIF `level` | SARIF `ruleId` |
+| :--- | :--- | :--- | :--- |
+| `BreakingApi` | `failure` | `error` | `BLAST001` breaking-api |
+| Sarkan referans (head'deki referans konumunda) | `failure` | `error` | `BLAST002` dangling-reference |
+| `Behavioral` ve (≥3 kesin çağırıcı **veya** bir giriş noktasını etkiliyor) | `warning` | `warning` | `BLAST003` high-impact-behavior |
+| Diğer `Behavioral` (`CrossFileMovedAndUpdated` / `MovedAndUpdated` dahil) | `notice` | `note` | `BLAST004` behavior-change |
+| `Structural`, `Cosmetic` | — | — | — |
+
+- **Konum:** Annotation, değişikliğin ilk kanıt satırına (`new_line`), kanıt yoksa `new_span`'a basılır; mesaj, özet ve çağrı zinciri içerir. Head'de karşılığı olmayan değişiklikler (ör. referansı kalmamış bir silme) annotation almaz, yalnızca yorumda görünür.
+- **Check run:** Head SHA üzerinde `Blastree` adıyla oluşturulur. `conclusion`: kapı tetiklendiyse `failure`, `BreakingApi` var ama kapılar kapalıysa `neutral`, aksi halde `success`.
+- **Gruplama:** GitHub tek istekte en fazla 50 annotation kabul eder. İlk 50'si oluşturma isteğinde, kalanlar 50'lik `PATCH` istekleriyle eklenir (annotation'lar birikir). Toplam üst sınır 1000; önem sırasına göre (failure → warning → notice, sonra yol/satır) seçilir.
+
+### 10.6. Fork PR'ları ve Yetkisiz Token
+
+Fork'tan gelen PR'larda `GITHUB_TOKEN` salt okunurdur; yorum ve check run istekleri 403 döner. Bu durumda (veya `head.repo` ≠ `base.repo` tespit edildiğinde):
+
+- Rapor Markdown'u `$GITHUB_STEP_SUMMARY` dosyasına yazılır.
+- Annotation'lar workflow komutlarıyla basılır: `::error file=<yol>,line=<n>,title=<başlık>::<mesaj>` (GitHub'ın adım başına 10 `error` + 10 `warning` ve iş başına 50 annotation sınırına uyularak, önem sırasına göre).
+- Yetki hatası işi başarısız yapmaz; uyarı olarak loglanır. Çıkış kodu yalnızca kapılara göre belirlenir.
+
+### 10.7. SARIF 2.1.0
+
+- `version: "2.1.0"`, `$schema` alanı, `runs[0].tool.driver` içinde `name: "Blastree"`, `version`, `informationUri` ve §10.5'teki kurallar (`rules`).
+- Her sonuç: `ruleId`, `level`, `message.text`, `locations[].physicalLocation` (`artifactLocation.uri` repo köküne göre, `uriBaseId: "%SRCROOT%"`; `region.startLine/endLine`), `partialFingerprints: { "blastree/v1": <change.id> }`, `properties: { category, action, symbol }`.
+- Zaman damgası içeren alanlar (`invocations` vb.) yazılmaz (determinizm).
+- Testlerde resmi SARIF 2.1.0 JSON şemasına karşı doğrulanır (şema dosyası repoya eklenir).
+
+---
+
+## 11. Determinizm, Performans ve Güvenlik
+
+### 11.1. Determinizm Kuralları (zorunlu)
+
+1. Süre tabanlı limit yoktur; yalnızca bayt ve düğüm sayısı limitleri.
+2. Çıktıya giden hiçbir şey `HashMap`/`HashSet` iterasyon sırasına bağlı değildir; çıktılar her zaman sıralanır: değişiklikler (yol, satır, nitelikli ad, id); etkilenenler (hop, güven azalan, yol, ad).
+3. `rayon` sonuçları sıra koruyan `par_iter().map(..).collect::<Vec<_>>()` ile toplanır; birleştirme adımları sıralı yapılır.
+4. Her açgözlü seçimin tanımlı bir eşitlik bozucusu vardır (yol, satır, ön-sıra indeksi).
+5. Risk skoru ve yüzdeler tamsayı aritmetiğiyle hesaplanır.
+6. Yollar repo köküne göre ve `/` ayraçlıdır (Windows dahil).
+7. Çıktılarda zaman damgası, mutlak yol veya makine adı bulunmaz.
+8. CI'da aynı fixture'lar Linux ve Windows'ta çalıştırılır; JSON çıktıları bayt-bayt karşılaştırılır.
+
+### 11.2. Performans
+
+- Hedef: 500 dosyalık sentetik repoda parse + diff + çağrı grafiği toplam süresi `ubuntu-latest` (4 vCPU) üzerinde **< 2 saniye**.
+- Değişmemiş dosyalar bir kez parse edilir; değişen dosyalar iki kez (base + head).
+- Büyük ve üretilmiş dosyalar §6.1'e göre analiz dışıdır (DoS/OOM koruması).
+
+### 11.3. Güvenlik
+
+- **Kod çalıştırılmaz:** Yalnızca parse edilir; analiz edilen repo içindeki hiçbir script, hook veya yapılandırma çalıştırılmaz.
+- **Sıfır kod sızdırma:** Tüm analiz kullanıcının runner'ında yerel olarak çalışır; kaynak kod hiçbir üçüncü taraf sunucuya veya LLM API'sine gönderilmez. Tek ağ trafiği `github` modunda GitHub API'sinedir.
+- Token asla loglanmaz; `tracing` çıktılarında `Authorization` başlıkları maskelenir.
+- git çağrıları sabit, güvenli bayraklarla yapılır (`-c core.quotepath=off`, `-z` NUL ayraçlı çıktı, kullanıcı `diff.external`/`textconv` ayarlarını devre dışı bırakan `--no-ext-diff --no-textconv`).
+
+### 11.4. Kod Kalitesi Kapıları
+
+Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`. Opsiyonel: `cargo deny check` (lisans ve güvenlik denetimi).
+
+---
+
+## 12. Test ve Doğrulama Stratejisi
+
+1. **Birim testleri:** Her `LanguageAdapter` için rol sınıflandırma, export tespiti, imza çıkarımı, referans çıkarımı ve kanonikleştirme. Eşdeğerlik testleri **iki yönlüdür**:
+   - *Eşit olmalı:* `'a'` = `"a"`, `0xFF` = `255`, `1_000` = `1000`, `x => x` = `(x) => x`, `{'a': 1}` = `{a: 1}`, `(a * b) + c` = `a * b + c`, trailing comma ve yorum farkları.
+   - *Farklı olmalı:* Python `1` ≠ `1.0`, `b'x'` ≠ `'x'`, `(a?.b).c` ≠ `a?.b.c`, `(a + b) * c` ≠ `a + b * c`, `"1"` ≠ `1`.
+2. **Altın snapshot testleri (`insta`):** Her senaryo `tests/fixtures/` altında base/head dosya çiftleri veya küçük repolar olarak tutulur; JSON, Markdown ve SARIF çıktıları snapshot ile doğrulanır. Zorunlu senaryolar:
+   - Dosya içi taşıma → `Moved`; yalnızca satır kayması → değişiklik **yok**
+   - Başka dosyaya taşıma → `CrossFileMoved` (`Structural`)
+   - Export edilen sembol taşındı, eski importlar kaldı → `BreakingApi` + sarkan referanslar
+   - Taşınırken mantık değişimi → `CrossFileMovedAndUpdated` (`Behavioral`)
+   - Taşınırken yalnızca yerel rename → `CrossFileMovedAndUpdated` (`Structural`)
+   - Sona opsiyonel parametre → kırmaz; zorunlu parametre ekleme → `BreakingApi`
+   - Python parametre adı değişimi → `BreakingApi`; TS parametre adı değişimi → `Structural`
+   - Koşul tersine çevirme → `Behavioral` + `ConditionChanged` kanıtı
+   - Docstring değişimi → `Cosmetic`; import sırası → `Cosmetic`
+   - Prettier/Black'ten geçirilmiş dosya → tamamı `Cosmetic`
+   - Dinamik çağrı → `Heuristic`; barrel üzerinden import → `SameModule`; JSX kullanımı → kenar
+3. **Formatlayıcı korpusu:** Gerçek Prettier ve Black çıktıları (çevrimdışı üretilip commit'lenmiş) üzerinde kozmetik tespit oranı ölçülür; hedef %100.
+4. **Determinizm testi:** Aynı analiz iki kez ve Linux/Windows'ta çalıştırılır; çıktılar bayt-bayt eşit olmalıdır.
+5. **Şema doğrulama:** SARIF çıktısı resmi 2.1.0 şemasına, JSON çıktısı `schema_version: 1` sözleşmesine karşı doğrulanır.
+6. **Gerçek PR regresyon seti:** Açık kaynak TypeScript ve Python repolarından en az 10 gerçek refactor/bugfix PR'ı; yanlış pozitif oranı ölçülür. Hedef: `BreakingApi` yanlış pozitif oranı < %5.
+7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
+
+---
+
+## 13. Aşamalı Uygulama Planı (Milestone ve Kabul Kriterleri)
+
+Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler geçtikten sonra commit'lenir.
+
+### Faz 0 — Workspace İskeleti ve Kalite Altyapısı
+- **Yapılacaklar:** Cargo workspace (edition 2024, resolver 3), altı crate (`blastree-ast`, `blastree-diff`, `blastree-graph`, `blastree-git`, `blastree-report`, `blastree-cli`), `rust-toolchain.toml`, `rustfmt`/`clippy` ayarları, `.gitattributes`, Linux + Windows CI workflow'u.
+- **Kabul kriteri:** `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings` ve `cargo test --workspace` hatasız; `blastree --version` çalışır.
+
+### Faz 1 — `blastree-ast`: IR, Kanonikleştirme ve TS/JS/Python Adaptörleri
+- **Yapılacaklar:** §5.1–5.4 tipleri; dosya politikası (§6.1); IR inşası ve `NodeTreatment` kuralları (§6.2); Merkle hash (§6.3); TS/TSX/JS ve Python adaptörleri (tanım, export, imza, referans, docstring çıkarımı).
+- **Kabul kriteri:** §12.1'deki eşit/farklı tablolarının tamamı geçer; aynı fonksiyonu farklı girinti, tırnak, trailing comma, yorum ve parantezlerle içeren dosyalar aynı `subtree_hash`'i üretir; referans çıkarımı JSX, `new`, dekoratör, callback ve `extends` biçimlerini yakalar.
+
+### Faz 2 — `blastree-diff`: Eşleme, Aksiyonlar, Toplama, Sınıflandırma
+- **Yapılacaklar:** 4 fazlı eşleme (§6.4), düğüm aksiyonları (§6.5), sembol toplama (§6.6), sınıflandırma ve imza uyumluluğu (§6.7–6.8), satır atfı (§6.9).
+- **Kabul kriteri:** §12.2'deki diff senaryoları `insta` snapshot testlerinden geçer (sarkan referans gerektirenler hariç; onlar Faz 3'te).
+
+### Faz 3 — `blastree-graph`: Çağrı Grafiği, Blast Radius, Risk
+- **Yapılacaklar:** Modül çözümleme (§7.2), kenar çözümleme ve güven (§7.3), hayalet düğüm ve sarkan referans (§7.4), reverse BFS (§7.5), giriş noktası/test tespiti (§7.6), risk skoru (§7.7).
+- **Kabul kriteri:** Açık import ile bağlı A → B → C zincirinde `Exact`, barrel üzerinden `SameModule`, dinamik çağrıda `Heuristic` güveni doğru yayılır ve iki grup ayrı listelenir; taşınan export'un eski importları sarkan referans olarak bulunur; §7.7'deki örnek birebir 62 puan üretir.
+
+### Faz 4 — `blastree-git`, `blastree-report` ve `blastree-cli` Entegrasyonu
+- **Yapılacaklar:** git CLI arka ucu (merge-base, rename tespiti, içerik okuma, çalışma ağacı modu), Terminal/JSON/Markdown/SARIF raporlayıcıları, `.blastree.toml`, `analyze` ve `diff` komutları, çıkış kodları.
+- **Kabul kriteri:** `blastree analyze --base main --head HEAD --format sarif` resmi şemaya uygun SARIF 2.1.0 üretir; `--format markdown` gerçek bir Git reposunda okunabilir özet basar; determinizm testi (§12.4) geçer.
+
+### Faz 5 — GitHub Action, Check Run Annotation'ları ve Canlı Test
+- **Yapılacaklar:** `blastree github` modu (idempotent yorum, check run + 50'lik annotation grupları, fork fallback'i), release workflow'u (çok platformlu binary'ler + SHA-256), composite `action.yml`.
+- **Kabul kriteri:** Test reposunda açılan bir PR'da Action otomatik tetiklenir; tekrar push'ta yorum güncellenir (yeni yorum açılmaz); `BreakingApi` ve yüksek etkili satırlar *Files Changed* ekranında satır içi annotation olarak görünür; fork PR'ında rapor job summary'ye düşer.
+
+### Faz 6 (Opsiyonel) — WASM ve Tarayıcı Eklentisi
+- **Yapılacaklar:** Önce tree-sitter'ın `wasm32` hedefine derlenmesi için teknik keşif (spike); ardından `blastree-wasm` ve GitHub PR sayfasına "Semantik Görünüm" sekmesi ekleyen Manifest V3 eklentisi.
+- **Kabul kriteri:** Eklenti hiçbir dış sunucuya istek atmadan yerel WASM motoruyla PR farklarını sınıflandırıp gösterir.
+
+### Son Adım — İngilizce'ye Geçiş
+- Bu doküman İngilizce `docs/SPEC.md` olarak çevrilir (`SPEC.tr.md` Türkçe kopya olarak kalır); README ve diğer dokümanlar çevrilir.
+
+---
+
+## Ek A: Taslak Şartnameden Farklar
+
+**Düzeltilen hatalar**
+
+1. Karşılaştırma `base..head` yerine `merge-base(base, head)..head` (§2, §10.3); Action'da head SHA olay dosyasından alınır.
+2. Dosyalar arası benzerlikte Dice yerine hash çantası benzerliği; taslaktaki tanımla skor her zaman 0'dı (§6.4 Faz D).
+3. Export edilen sembolün başka dosyaya taşınması, eski importlar kaldıysa `BreakingApi` (§6.7).
+4. Python için export tanımı ve parametre adının API olduğu kuralı (§6.7).
+5. "Parametre sayısı değişti = BreakingApi" yerine imza uyumluluk tablosu (§6.8).
+6. String/sayı literal'leri tree-sitter'da yaprak olmadığı için "atomic" düğüm kavramı (§6.2).
+7. Sayı normalizasyonunda tip koruma (Python int/float, JS BigInt) (§6.2).
+8. Parantez soymada öncelik analizine gerek olmadığı; optional chaining istisnası (§6.2).
+9. Python string önekleri (`b`, `r`, `f`) korunur (§6.2).
+10. `.tsx` için ayrı gramer, JS için `tree-sitter-javascript` (§6.1).
+11. Annotation kurallarındaki çelişki tek tabloda giderildi (§10.5).
+12. Taşınırken değişen fonksiyonun kategorisi `max(Structural, iç kategori)` (§6.7).
+13. Risk skorunda global tekilleştirme, test dosyalarının puan dışı tutulması, giriş noktası tanımının daraltılması, tamsayı aritmetiği ve risk bantları (§7.6, §7.7).
+14. Süre tabanlı limit kaldırıldı (determinizm) (§6.1, §11.1).
+15. Dosya taraması `call-graph`'tan `blastree-git`'e taşındı (mimari kural) (§4.3, §7.1).
+16. Entegrasyon testleri crate `tests/` klasörlerine taşındı; kök `tests/` derlenmiyordu (§4.1).
+17. Dockerfile tabanlı action yerine önceden derlenmiş binary indiren composite action (§10.2).
+18. Fork PR'ları için step summary + workflow komutu fallback'i (§10.6).
+19. `SameModule`'ün TS/Python için anlamlı yeniden tanımı (§7.3).
+
+**Tamamlanan eksikler**
+
+20. Düğüm aksiyonlarından sembol seviyesine toplama (§6.6).
+21. GumTree recovery fazı ve aynı-tür kısıtı (§6.4 Faz C).
+22. LCS tabanlı taşıma tespiti; satır kaymasının taşıma sayılmaması (§6.5).
+23. `Renamed` aksiyonu ve yerel rename kuralları (§5.5, §6.7).
+24. Faz sırası: PR geneli birebir eşleme bottom-up'tan önce (§6.4 Faz B).
+25. Modül çözümleme (TS/JS ve Python) (§7.2).
+26. JSX, `new`, dekoratör, callback (değer referansı), kalıtım referansları (§5.2).
+27. Nitelikli düğüm kimliği ve `<module>` sözde düğümü (§7.1).
+28. Hayalet düğüm ve sarkan referans (§7.4).
+29. Heuristic kenar patlaması koruması (§7.3).
+30. Somut giriş noktası ve test dosyası kuralları (§7.6).
+31. Yaygın TS tanım biçimleri ve Python `decorated_definition` (§8).
+32. Docstring'lerin kozmetik kanala alınması (§6.2).
+33. Tree-sitter parse hataları, BOM, UTF-8 dışı dosyalar (§6.1).
+34. Ek Prettier/Black eşdeğerlikleri ve yan etkili import istisnası (§6.2, §6.7).
+35. IR veri modeli düzeltmeleri (yaprak `label`, `field`, `size`, `Span`; `Whitespace` rolü kaldırıldı) (§5.1).
+36. Belirsizliksiz hash kodlaması (uzunluk öneki + tip etiketi) (§6.3).
+37. `LanguageAdapter`'a `treatment`, `canonical_kind`, `extract_definitions` ve giriş noktası metotları (§5.4).
+38. Üst düzey `AnalysisReport`, `schema_version`, kararlı değişiklik kimliği ve kanıt satırları (§5.5, §5.7, §6.6).
+39. `.blastree.toml` konfigürasyonu ve öncelik sırası (§9.3, §9.4).
+40. CLI komut yüzeyi (§9.1); bağımsız kapılar (§9.2).
+41. Satır atfı ve gürültü oranı algoritması (§6.9).
+42. Determinizm kuralları (§11.1).
+43. PR yorumu boyut sınırı, yazar kontrolü, annotation konumu, SARIF yükleme adımı (§10.4–10.7).
+44. Ek hariç tutma kuralları (`linguist-generated`, `@generated`, ek kilit dosyaları) (§6.1).
+45. WASM derleme riski ve spike şartı (§4.2, Faz 6).
+46. Adlandırma: `semantic-diff` → `blastree` (binary, crate'ler, işaretçi, action).
+
+**Teknoloji değişiklikleri**
+
+47. `git2` → git CLI (`GitBackend` trait'i arkasında); `octocrab + tokio` → `ureq`; `handlebars` → `std::fmt`; eklenenler: `tree-sitter-javascript`, `similar`, `globset`, `toml`, `insta`, `criterion` (§4.2).
+
+## Ek B: Sonraki Sürümlere Bırakılan Konular
+
+- TS tip referansı kenarları (export edilen arayüz/tip değişikliklerinin kullanıcılarını etki alanına katmak).
+- Monorepo workspace çözümlemesi (`package.json` workspaces, `pnpm-workspace.yaml`).
+- Yerine koyma içermeyen template literal'lerin string ile eşdeğer sayılması.
+- Python örtük string birleştirmesi (`"a" "b"` = `"ab"`).
+- Fonksiyon ↔ metot dönüşümlerinin (sınıfa taşıma) taşıma olarak tanınması.
+- Artımlı (incremental) parse önbelleği.
+- Faz 2 dilleri: Rust, Go, Java.
