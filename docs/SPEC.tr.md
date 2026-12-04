@@ -194,6 +194,7 @@ pub struct IrNode {
     pub children: Vec<NodeId>,          // Yalnızca hash'e giren (semantik) çocuklar
     pub kind: &'static str,             // Kanonik tür adı (tree-sitter türü veya takma adı)
     pub field: Option<&'static str>,    // Ebeveyndeki tree-sitter alan adı (ör. "condition")
+    pub is_named: bool,                 // Tree-sitter isimli düğümü mü (anonim token'lar: `+`, `async`...)
     pub role: SemanticRole,
     pub label: Option<String>,          // Yalnızca yaprak/atomik düğümlerde: kanonik token
     pub subtree_hash: Hash32,           // Blake3 Merkle hash (§6.3)
@@ -224,7 +225,9 @@ pub struct Trivia { pub kind: TriviaKind, pub span: Span }
 pub enum TriviaKind { Comment, Docstring }
 ```
 
-Taslağa göre değişiklikler: düğüm başına `normalized_text: String` yerine yalnızca yapraklarda `label` (iç düğümlerde metin saklamak O(n²) bellek demektir); `field`, `size` ve sütunlu `Span` eklendi; tree-sitter boşluk düğümü üretmediği için `Whitespace` rolü kaldırıldı; yorum ve docstring'ler `trivia` kanalına alındı; `kind` tree-sitter'ın döndürdüğü `&'static str` olarak tutulur.
+Taslağa göre değişiklikler: düğüm başına `normalized_text: String` yerine yalnızca yapraklarda `label` (iç düğümlerde metin saklamak O(n²) bellek demektir); `field`, `size` ve sütunlu `Span` eklendi; tree-sitter boşluk düğümü üretmediği için `Whitespace` rolü kaldırıldı; yorum ve docstring'ler `trivia` kanalına alındı; `kind` ve `field` `&'static str` olarak tutulur. Tree-sitter 0.27 bu adları ağacın ömrüne bağladığı için her gramerin tür ve alan adı tablosu süreç başına bir kez `'static` kopyaya alınır (birkaç yüz kısa metin; bellek sınırlı ve sabittir).
+
+Giriş noktası `parse_source(file_path, language, source, &ParseOptions) -> Result<ParsedFile, ParseError>` fonksiyonudur. `ParsedFile` arena'yı, tanımları, referansları ve giriş noktası ipuçlarını birlikte taşır. `ParseOptions` iki limit içerir: `max_nodes` (varsayılan 50.000, aşılırsa `ParseError::NodeLimit`) ve `max_depth` (varsayılan 1.500 iç içe düğüm, aşılırsa `ParseError::TooDeep`). Derinlik limiti, sonraki fazlardaki ağaç algoritmalarının aşırı iç içe (çoğunlukla üretilmiş) dosyalarda yığın taşmasına düşmesini önler; her iki hata da dosyayı `node_limit` nedeniyle satır bazlı özete düşürür (§6.1).
 
 ### 5.2. Semboller ve Referanslar
 
@@ -242,11 +245,11 @@ pub struct SymbolDef {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", tag = "type", content = "name")]
 pub enum ImportedName {
     Named(String),   // import { a } / from m import a
-    Default,         // import a from "m"
-    Namespace,       // import * as ns / import pkg.mod as m
+    Default,         // import a from "m" / import { default as a } / export { default as a } from "m"
+    Namespace,       // import * as ns / import pkg.mod as m / require("m") / from m import *
     SideEffect,      // import "./polyfill"
 }
 
@@ -257,8 +260,8 @@ pub enum ReferenceKind {
     ReExport { module: String, imported: ImportedName, exported: String },
     Call { qualifier: Option<String> },   // `service.process()` için Some("service")
     New { qualifier: Option<String> },    // `new Foo()`
-    JsxElement,                           // `<PriceTag />`
-    Decorator,                            // `@app.get("/x")`
+    JsxElement { qualifier: Option<String> }, // `<PriceTag />`; `<Ui.Button />` için Some("Ui")
+    Decorator { qualifier: Option<String> },  // `@cache`; `@app.get("/x")` için Some("app")
     ValueRef,                             // Değer olarak geçilen ad: `app.get("/x", handler)`
     Extends,                              // `class A extends B` / `class A(B)`
 }
@@ -271,6 +274,8 @@ pub struct SymbolReference {
     pub span: Span,
 }
 ```
+
+Import referanslarında `target` içe aktarılan addır: `default`, isim alanı için `*`, yan etkili import için boş metin. Küçük harfle başlayan, niteleyicisiz JSX etiketleri (`<div>`) yerleşik HTML öğeleridir ve referans üretmez. Python'da bir dekoratörün kendi çağrısı (`@app.get("/x")`) yalnızca `Decorator` olarak raporlanır, ayrıca `Call` olarak raporlanmaz.
 
 ### 5.3. İmza Modeli
 
@@ -302,6 +307,8 @@ pub enum ParamKind {
 }
 ```
 
+Kanonik tip metni, annotation'ın kaynak metninden biçimlendirme atılarak elde edilir: tüm boşluklar silinir, yalnızca iki kelime karakteri arasında tek boşluk kalır (`Array< string >` → `Array<string>`, `keyof  T` → `keyof T`). TS overload kümelerinde (`function f(a: string): string;` + gövdeli uygulama) tek sembol üretilir ve uygulamanın imzası kullanılır. Python'da iç içe bir fonksiyondaki `yield` dış fonksiyonu generator yapmaz.
+
 ### 5.4. Dil Adaptörü (`LanguageAdapter`)
 
 Yeni bir dil eklemek için çekirdek motor değiştirilmez; yalnızca bu trait implemente edilir. Tree-sitter düğümüne erişen metotlar yalnızca IR inşası sırasında çağrılır; geri kalanlar IR üzerinde çalışır (test edilebilirlik ve WASM için).
@@ -315,27 +322,53 @@ pub enum NodeTreatment {
     Trivia,    // Hash dışı kozmetik kanal: yorum, docstring
 }
 
+pub struct AtomicLeaf { pub kind: &'static str, pub label: String }
+
+/// Eşdeğer iki yazımı aynı ağaca getiren sentetik sarmalayıcılar (ör. `x => x`).
+pub struct SyntheticWrap {
+    pub layers: &'static [(&'static str, Option<&'static str>)], // Dıştan içe: (tür, alan adı)
+    pub inner_field: Option<&'static str>,                     // Sarılan düğümün alan adı
+}
+
+/// Hash'te sırası önemsiz olan çocuklar.
+pub enum Unordered { No, All, Field(&'static str) }
+
 pub trait LanguageAdapter: Send + Sync {
-    fn id(&self) -> LanguageId;
-    fn file_extensions(&self) -> &'static [&'static str];
+    fn language(&self) -> LanguageId;
     fn tree_sitter_language(&self) -> tree_sitter::Language;
 
     // --- IR inşası sırasında (tree-sitter düğümü üzerinde) ---
     fn treatment(&self, node: &tree_sitter::Node, source: &[u8]) -> NodeTreatment;
-    /// Hash için kanonik tür adı (ör. Python `expression_list` -> `tuple`).
-    fn canonical_kind(&self, node: &tree_sitter::Node) -> &'static str;
-    /// Atomic düğümün kanonik etiketi (tırnak, kaçış dizisi, sayı tabanı...).
-    fn canonicalize_atomic(&self, node: &tree_sitter::Node, raw: &str) -> String;
-    fn classify_role(&self, node: &tree_sitter::Node, source: &[u8]) -> SemanticRole;
+    /// Hash için kanonik tür adı (ör. Python `expression_list` -> `tuple`). `kind` düğümün kendi türüdür.
+    fn canonical_kind(&self, kind: &'static str) -> &'static str { kind }
+    /// Atomic düğümün kanonik türü ve etiketi (tırnak, kaçış dizisi, sayı tabanı...).
+    fn atomic_leaf(&self, node: &tree_sitter::Node, kind: &'static str, raw: &str) -> AtomicLeaf;
+    /// Sıradan yaprak token'ın kanonik etiketi (ör. JSX metni, Python string öneki).
+    fn leaf_label(&self, node: &tree_sitter::Node, raw: &str) -> String { raw.to_string() }
+    fn synthetic_wrap(&self, node: &tree_sitter::Node, field: Option<&str>) -> Option<SyntheticWrap> { None }
+    fn unordered_children(&self, kind: &str) -> Unordered { Unordered::No }
+    fn classify_role(&self, node: &tree_sitter::Node) -> SemanticRole;
 
     // --- IR üzerinde ---
     fn extract_definitions(&self, arena: &AstArena) -> Vec<SymbolDef>;
-    fn extract_references(&self, arena: &AstArena) -> Vec<SymbolReference>;
+    /// `defs`, her referansın `from_symbol`'ünü (onu içeren en içteki tanım) bulmak için gerekir.
+    fn extract_references(&self, arena: &AstArena, defs: &[SymbolDef]) -> Vec<SymbolReference>;
     fn entry_point_hints(&self, arena: &AstArena, defs: &[SymbolDef]) -> Vec<EntryPointHint>;
 }
 ```
 
-`is_exported`, imza ve docstring tespiti `extract_definitions` içinde yapılır, çünkü dosya bağlamı gerektirir (ör. Python `__all__`, TS `export { a as b }` listeleri).
+`is_exported`, imza ve docstring tespiti `extract_definitions` içinde yapılır, çünkü dosya bağlamı gerektirir (ör. Python `__all__`, TS `export { a as b }` listeleri). Uzantıdan dil seçimi adaptörde değil, dosya politikasında (`language_for_path`, §6.1) yapılır; böylece TS ve TSX aynı adaptör tipini paylaşır.
+
+Giriş noktası ipuçları dile özgü kalıplardan çıkarıldığı için `EntryPointKind` ve `EntryPointHint` `blastree-ast`'te tanımlanır; `blastree-graph` bunları kullanır (§5.6, §7.6):
+
+```rust
+pub struct EntryPointHint {
+    pub kind: EntryPointKind,
+    pub symbol: String,     // Bu dosyadaki nitelikli ad veya import ile bağlanmış yerel ad
+    pub line: u32,
+    pub evidence: String,   // Ör. "@app.get", "app.get('/users')"
+}
+```
 
 ### 5.5. Diff Modelleri (`blastree-diff`)
 
@@ -426,7 +459,8 @@ pub enum EdgeConfidence {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct SymbolKey { pub file_path: String, pub qualified_name: String }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// `blastree-ast`'te tanımlıdır (§5.4), burada kullanılır.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryPointKind { HttpRoute, Main, ScheduledJob, PublicPackageExport, Configured }
 
@@ -530,7 +564,7 @@ Her değişen dosya için sırasıyla:
 Eşleşmeyenler → `unsupported_language`. Bu adımlardan elenen dosyalar sessizce atlanmaz; raporun "AST dışı dosyalar" bölümünde satır istatistikleriyle listelenir.
 
 7. **Parse hataları:** Tree-sitter hata toleranslıdır ve `ERROR`/`MISSING` düğümleri üretir. Hata düğümleri toplam düğümlerin %5'ini aşarsa veya değişen bir sembolün içindeyse dosya `parse_errors` nedeniyle satır bazlı özete düşer; aksi halde analiz sürer ve bir uyarı eklenir.
-8. **Düğüm limiti:** IR düğüm sayısı `analysis.max_nodes`'u (varsayılan 50.000) aşan dosyalar diff için satır bazlı özete düşer (`node_limit`), çağrı grafiği indekslemesine yine dahil edilir.
+8. **Düğüm limiti:** IR düğüm sayısı `analysis.max_nodes`'u (varsayılan 50.000) aşan veya 1.500'den derin iç içe yapı içeren dosyalar diff için satır bazlı özete düşer (`node_limit`), çağrı grafiği indekslemesine yine dahil edilir.
 
 > **Zaman sınırı yoktur.** Süre tabanlı kesmeler makineden makineye farklı çıktı üretir ve determinizmi bozar; yalnızca bayt ve düğüm sayısı limitleri kullanılır.
 
@@ -559,7 +593,7 @@ Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_
 | TS/JS string (`'..'`, `".."`) | Kaçış dizileri (`\'`, `\"`, `\n`, `\xHH`, `\uHHHH`, `\u{H..}`, satır devamı) çözülür; tek kanonik biçimde yeniden kodlanır. Geçersiz kaçışta ham metin. |
 | TS/JS template literal | v1'de normalize edilmez (yapısal kalır). |
 | TS/JS sayı | Tüm JS sayıları IEEE-754 `f64` olduğundan: `0x/0o/0b`, `_` ayraçları ve üs gösterimi çözülür, değer `f64`'e çevrilip Rust'ın en kısa geri-dönüşümlü gösterimiyle yazılır (`0xFF`, `255`, `2.55e2` → `255`). Eski stil sekizlik (`017`) ham kalır. BigInt (`10n`) ayrı tutulur: rakamlar normalize edilir, `n` korunur. |
-| Python string | Önek ayrıştırılır (büyük/küçük harf duyarsız: `r`, `b`, `u`, `f`, `rb`, `br`...). `u` önemsizdir ve atılır; **`b` korunur** (`b'x'` bytes'tır, `'x'` str'dir). Tek/üçlü tırnak farkı yok sayılır; `r` yoksa kaçışlar çözülür. f-string'ler atomik değildir (interpolasyon içerir); yalnızca tırnak token'ları kanonikleştirilir. |
+| Python string | Önek ayrıştırılır (büyük/küçük harf duyarsız: `r`, `b`, `u`, `f`, `rb`, `br`...). `u` önemsizdir ve atılır; **`b` korunur** (`b'x'` bytes'tır, `'x'` str'dir). Tek/üçlü tırnak farkı yok sayılır; `r` yoksa kaçışlar çözülür ve etiket çözülmüş değerden üretilir (`r'\n'` = `'\\n'`). İnterpolasyonsuz f-string düz string gibi atomiktir (`f'x'` = `'x'`); interpolasyonlu f-string atomik değildir, yalnızca tırnak token'ları kanonikleştirilir (`f'{a}'` = `f"{a}"`). |
 | Python sayı | **Tip korunur:** tamsayılar (`0x`, `0o`, `0b`, `_`, harf büyüklüğü) ondalığa çevrilir ve `int:` önekiyle etiketlenir (taşmada `_`'sız küçük harf ham metin); float'lar `f64` en kısa gösterimiyle `float:` önekiyle; sanal sayılar `complex:` önekiyle. Böylece `1` ≠ `1.0` kalır, `1_000` = `1000` ve `0xFF` = `255` olur. |
 | Regex | Ham metin. |
 
@@ -570,7 +604,9 @@ Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_
 | TS/JS ok fonksiyonu tek parametre: `x => x` vs `(x) => x` | Parantezsiz parametre, gramere uygun sentetik `formal_parameters` sarmalayıcısıyla hash'lenir. |
 | TS/JS tırnaklı nesne anahtarı: `{'a': 1}` vs `{a: 1}` | Değeri geçerli bir tanımlayıcı olan string anahtar `property_identifier` olarak etiketlenir. |
 | Python `return 1, 2` vs `return (1, 2)` | `expression_list` türü `tuple` takma adıyla hash'lenir (`canonical_kind`). |
-| İsimli import listesi sırası: `import { b, a }`, `from m import b, a` | Belirtici (specifier) çocukları hash'e göre sıralanır (sırasız küme olarak ele alınır). |
+| Python `a, b = c` vs `(a, b) = c` | `pattern_list` türü `tuple_pattern` takma adıyla hash'lenir. |
+| İsimli import/export listesi sırası: `import { b, a }`, `export { b, a }`, `from m import b, a`, `import os, sys` | Belirtici (specifier) çocukları hash'e göre sıralanır (sırasız küme olarak ele alınır). |
+| JSX metni: `<div>\n  hello\n</div>` vs `<div>hello</div>` | React'in JSX boşluk kuralı uygulanır: satırlar satır sonlarında kırpılır, yalnızca boşluktan oluşan satırlar atılır, kalanlar tek boşlukla birleştirilir; satır içi boşluklar korunur. Boş kalan JSX metin düğümü atılır. |
 
 > **Sınır:** Bu kurallar Prettier ve Black'in yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier/Black çıktılarından oluşan bir test korpusu ile ölçülür (§12).
 

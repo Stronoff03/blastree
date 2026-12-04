@@ -1,0 +1,664 @@
+//! Definitions, exports, signatures, references and entry point hints
+//! (SPEC §5.2, §5.3, §7.6).
+
+use blastree_ast::{
+    EntryPointKind, ImportedName, LanguageId, ParamKind, ParseOptions, ParsedFile, ReferenceKind,
+    SemanticRole, SymbolDef, parse_source,
+};
+
+fn parse_at(path: &str, language: LanguageId, source: &str) -> ParsedFile {
+    parse_source(path, language, source, &ParseOptions::default()).expect("parse failed")
+}
+
+fn parse(language: LanguageId, source: &str) -> ParsedFile {
+    parse_at("src/test", language, source)
+}
+
+fn def<'a>(file: &'a ParsedFile, qualified_name: &str) -> &'a SymbolDef {
+    file.definitions
+        .iter()
+        .find(|d| d.qualified_name == qualified_name)
+        .unwrap_or_else(|| {
+            let names: Vec<_> = file.definitions.iter().map(|d| &d.qualified_name).collect();
+            panic!("definition `{qualified_name}` not found; have {names:?}")
+        })
+}
+
+fn def_names(file: &ParsedFile) -> Vec<&str> {
+    file.definitions
+        .iter()
+        .map(|d| d.qualified_name.as_str())
+        .collect()
+}
+
+fn exported(file: &ParsedFile) -> Vec<&str> {
+    file.definitions
+        .iter()
+        .filter(|d| d.is_exported)
+        .map(|d| d.qualified_name.as_str())
+        .collect()
+}
+
+/// True if `from` has a reference to `target` matching `kind`.
+fn has_ref(
+    file: &ParsedFile,
+    from: &str,
+    target: &str,
+    kind: impl Fn(&ReferenceKind) -> bool,
+) -> bool {
+    file.references
+        .iter()
+        .any(|r| r.from_symbol == from && r.target == target && kind(&r.kind))
+}
+
+fn assert_ref(file: &ParsedFile, from: &str, target: &str, kind: impl Fn(&ReferenceKind) -> bool) {
+    assert!(
+        has_ref(file, from, target, kind),
+        "no matching reference {from} -> {target}; have:\n{:#?}",
+        file.references
+            .iter()
+            .map(|r| (&r.from_symbol, &r.target, &r.kind))
+            .collect::<Vec<_>>()
+    );
+}
+
+fn is_call(k: &ReferenceKind) -> bool {
+    matches!(k, ReferenceKind::Call { .. })
+}
+
+// ---------------------------------------------------------------- TS / JS
+
+const TS_DEFS: &str = r#"
+export function calculateTotal(items: Item[], taxRate = 0.18): number { return 0; }
+export const formatPrice = (value: number, currency?: string): string => `${value}`;
+const helper = function () {};
+export async function* stream(...chunks: string[]) {}
+export default class PriceCalc extends Base implements Calc {
+  rate = 1;
+  apply = (x: number) => x * this.rate;
+  compute(a: number): number { return a; }
+  private secret() {}
+  #hidden() {}
+}
+export interface Calc { compute(a: number): number; }
+export type Money = number;
+export enum Currency { Usd, Eur }
+function outer() { function inner() {} }
+export function overloaded(a: string): string;
+export function overloaded(a: number): number;
+export function overloaded(a: any): any { return a; }
+function local() {}
+export { local as publicLocal };
+"#;
+
+#[test]
+fn typescript_definitions() {
+    let file = parse(LanguageId::TypeScript, TS_DEFS);
+    let names = def_names(&file);
+    for expected in [
+        "calculateTotal",
+        "formatPrice",
+        "helper",
+        "stream",
+        "PriceCalc",
+        "PriceCalc.apply",
+        "PriceCalc.compute",
+        "PriceCalc.secret",
+        "Calc",
+        "Money",
+        "Currency",
+        "outer",
+        "outer.inner",
+        "overloaded",
+        "local",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    // A field with a non-function value is not a definition.
+    assert!(!names.contains(&"PriceCalc.rate"), "{names:?}");
+    // Overload signatures merge into one symbol.
+    assert_eq!(names.iter().filter(|n| **n == "overloaded").count(), 1);
+    assert!(!names.iter().any(|n| n.starts_with("overloaded#")));
+
+    assert_eq!(def(&file, "PriceCalc").role, SemanticRole::ClassOrStructDef);
+    assert_eq!(
+        def(&file, "PriceCalc.compute").role,
+        SemanticRole::MethodDef
+    );
+    assert_eq!(def(&file, "Calc").role, SemanticRole::InterfaceOrTraitDef);
+    assert_eq!(def(&file, "Money").role, SemanticRole::TypeAliasDef);
+    assert_eq!(def(&file, "calculateTotal").role, SemanticRole::FunctionDef);
+    assert_eq!(def(&file, "formatPrice").role, SemanticRole::FunctionDef);
+}
+
+#[test]
+fn typescript_exports() {
+    let file = parse(LanguageId::TypeScript, TS_DEFS);
+    let exported = exported(&file);
+    for name in [
+        "calculateTotal",
+        "formatPrice",
+        "stream",
+        "PriceCalc",
+        "PriceCalc.apply",
+        "PriceCalc.compute",
+        "Calc",
+        "Money",
+        "Currency",
+        "overloaded",
+        "local",
+    ] {
+        assert!(
+            exported.contains(&name),
+            "{name} not exported: {exported:?}"
+        );
+    }
+    for name in ["helper", "outer", "outer.inner", "PriceCalc.secret"] {
+        assert!(!exported.contains(&name), "{name} wrongly exported");
+    }
+    assert!(
+        def(&file, "PriceCalc")
+            .export_names
+            .contains(&"default".to_string())
+    );
+    assert_eq!(def(&file, "local").export_names, ["publicLocal"]);
+}
+
+#[test]
+fn typescript_signatures() {
+    let file = parse(LanguageId::TypeScript, TS_DEFS);
+    let sig = def(&file, "calculateTotal").signature.clone().unwrap();
+    assert_eq!(sig.params.len(), 2);
+    assert_eq!(sig.params[0].name, "items");
+    assert!(!sig.params[0].optional);
+    assert_eq!(sig.params[0].type_text.as_deref(), Some("Item[]"));
+    assert_eq!(sig.params[1].name, "taxRate");
+    assert!(sig.params[1].optional);
+    assert_eq!(sig.return_type.as_deref(), Some("number"));
+    assert!(!sig.is_async);
+
+    let sig = def(&file, "formatPrice").signature.clone().unwrap();
+    assert!(sig.params[1].optional, "`currency?` is optional");
+    assert_eq!(sig.return_type.as_deref(), Some("string"));
+
+    let sig = def(&file, "stream").signature.clone().unwrap();
+    assert!(sig.is_async && sig.is_generator);
+    assert_eq!(sig.params[0].kind, ParamKind::Rest);
+    assert_eq!(sig.params[0].name, "chunks");
+
+    // The implementation signature of an overload set is used.
+    let sig = def(&file, "overloaded").signature.clone().unwrap();
+    assert_eq!(sig.params[0].type_text.as_deref(), Some("any"));
+}
+
+#[test]
+fn typescript_formatting_does_not_change_signatures() {
+    let a = parse(
+        LanguageId::TypeScript,
+        "export function f(a: Array<string>, b?: { x: number }): Promise<void> {}",
+    );
+    let b = parse(
+        LanguageId::TypeScript,
+        "export function f(\n  a: Array< string >,\n  b?: {x:number},\n): Promise<void> {}",
+    );
+    assert_eq!(def(&a, "f").signature, def(&b, "f").signature);
+}
+
+const TSX_REFS: &str = r#"
+import React, { useState as useLocalState } from 'react';
+import * as Ui from './ui';
+import { PriceTag } from './price-tag';
+import './polyfill';
+export { formatPrice, default as Calc } from './pricing';
+export * from './money';
+const lodash = require('lodash');
+
+@Component({ selector: 'cart' })
+class CartView extends React.Component implements Renderable {
+  @Input() items = [];
+  render() {
+    const [state] = useLocalState(0);
+    const calc = new PriceCalc(state);
+    this.items.map(formatItem);
+    return <Ui.Panel><PriceTag value={calc.total()} onClick={handleClick} /><div /></Ui.Panel>;
+  }
+}
+
+function formatItem(item) { return lodash.round(item.price); }
+setTimeout(flush, 10);
+"#;
+
+#[test]
+fn tsx_references() {
+    let file = parse(LanguageId::Tsx, TSX_REFS);
+    let module = "<module>";
+
+    assert_ref(&file, module, "default", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::Default, local }
+            if module == "react" && local == "React")
+    });
+    assert_ref(&file, module, "useState", |k| {
+        matches!(k, ReferenceKind::Import { imported: ImportedName::Named(n), local, .. }
+            if n == "useState" && local == "useLocalState")
+    });
+    assert_ref(&file, module, "*", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::Namespace, local }
+            if module == "./ui" && local == "Ui")
+    });
+    assert_ref(&file, module, "", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::SideEffect, .. }
+            if module == "./polyfill")
+    });
+    assert_ref(&file, module, "formatPrice", |k| {
+        matches!(k, ReferenceKind::ReExport { module, exported, .. }
+            if module == "./pricing" && exported == "formatPrice")
+    });
+    assert_ref(&file, module, "default", |k| {
+        matches!(k, ReferenceKind::ReExport { exported, imported: ImportedName::Default, .. }
+            if exported == "Calc")
+    });
+    assert_ref(&file, module, "*", |k| {
+        matches!(k, ReferenceKind::ReExport { module, imported: ImportedName::Namespace, .. }
+            if module == "./money")
+    });
+    assert_ref(&file, module, "*", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::Namespace, local }
+            if module == "lodash" && local == "lodash")
+    });
+
+    // Decorators, extends and implements belong to the class.
+    assert_ref(&file, "CartView", "Component", |k| {
+        matches!(k, ReferenceKind::Decorator { qualifier: None })
+    });
+    assert_ref(&file, "CartView", "Component", |k| {
+        matches!(k, ReferenceKind::Extends)
+    });
+    assert_ref(&file, "CartView", "Renderable", |k| {
+        matches!(k, ReferenceKind::Extends)
+    });
+
+    let render = "CartView.render";
+    assert_ref(&file, render, "useLocalState", is_call);
+    assert_ref(&file, render, "PriceCalc", |k| {
+        matches!(k, ReferenceKind::New { qualifier: None })
+    });
+    assert_ref(&file, render, "PriceTag", |k| {
+        matches!(k, ReferenceKind::JsxElement { qualifier: None })
+    });
+    assert_ref(
+        &file,
+        render,
+        "Panel",
+        |k| matches!(k, ReferenceKind::JsxElement { qualifier: Some(q) } if q == "Ui"),
+    );
+    assert_ref(
+        &file,
+        render,
+        "total",
+        |k| matches!(k, ReferenceKind::Call { qualifier: Some(q) } if q == "calc"),
+    );
+    // Callbacks are value references.
+    assert_ref(&file, render, "formatItem", |k| {
+        matches!(k, ReferenceKind::ValueRef)
+    });
+    assert_ref(&file, render, "handleClick", |k| {
+        matches!(k, ReferenceKind::ValueRef)
+    });
+    assert_ref(&file, module, "flush", |k| {
+        matches!(k, ReferenceKind::ValueRef)
+    });
+    assert_ref(
+        &file,
+        "formatItem",
+        "round",
+        |k| matches!(k, ReferenceKind::Call { qualifier: Some(q) } if q == "lodash"),
+    );
+    // Intrinsic elements are not references.
+    assert!(!has_ref(&file, render, "div", |_| true));
+}
+
+#[test]
+fn javascript_commonjs_and_arrow_shapes() {
+    let source = r#"
+const { parse } = require('./parser');
+function run(input) { return parse(input).map(x => x * 2); }
+const shout = s => s.toUpperCase();
+module.exports = { run };
+exports.shout = shout;
+"#;
+    let file = parse(LanguageId::JavaScript, source);
+    let names = def_names(&file);
+    assert!(
+        names.contains(&"run") && names.contains(&"shout"),
+        "{names:?}"
+    );
+    let exported = exported(&file);
+    assert!(exported.contains(&"run"), "{exported:?}");
+    assert!(exported.contains(&"shout"), "{exported:?}");
+    assert_ref(&file, "run", "parse", is_call);
+    let sig = def(&file, "shout").signature.clone().unwrap();
+    assert_eq!(sig.params.len(), 1);
+    assert_eq!(sig.params[0].name, "s");
+}
+
+#[test]
+fn anonymous_default_export() {
+    let file = parse(
+        LanguageId::TypeScript,
+        "export default function () { return helper(); }\nfunction helper() {}",
+    );
+    let d = file
+        .definitions
+        .iter()
+        .find(|d| d.export_names.contains(&"default".to_string()))
+        .unwrap_or_else(|| panic!("no default export: {:?}", def_names(&file)));
+    assert!(d.is_exported);
+    assert_ref(&file, &d.qualified_name, "helper", is_call);
+}
+
+#[test]
+fn ecmascript_entry_points() {
+    let source = r#"
+import { listUsers } from './users';
+const app = express();
+app.get('/users', listUsers);
+router.post("/orders", async (req, res) => {});
+cron.schedule('0 * * * *', cleanup);
+"#;
+    let file = parse(LanguageId::TypeScript, source);
+    let kinds: Vec<_> = file
+        .entry_points
+        .iter()
+        .map(|e| (e.kind, e.symbol.as_str()))
+        .collect();
+    assert!(
+        kinds.contains(&(EntryPointKind::HttpRoute, "listUsers")),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&(EntryPointKind::ScheduledJob, "cleanup")),
+        "{kinds:?}"
+    );
+    assert!(
+        file.entry_points
+            .iter()
+            .any(|e| e.kind == EntryPointKind::HttpRoute && e.line == 5),
+        "{:?}",
+        file.entry_points
+    );
+
+    let next = parse_at(
+        "app/api/users/route.ts",
+        LanguageId::TypeScript,
+        "export async function GET() {}\nexport function helper() {}",
+    );
+    let kinds: Vec<_> = next
+        .entry_points
+        .iter()
+        .map(|e| (e.kind, e.symbol.as_str()))
+        .collect();
+    assert_eq!(kinds, [(EntryPointKind::HttpRoute, "GET")]);
+
+    let pages = parse_at(
+        "pages/api/hello.js",
+        LanguageId::JavaScript,
+        "export default function handler(req, res) {}",
+    );
+    assert!(
+        pages
+            .entry_points
+            .iter()
+            .any(|e| e.kind == EntryPointKind::HttpRoute && e.symbol == "handler"),
+        "{:?}",
+        pages.entry_points
+    );
+}
+
+// ---------------------------------------------------------------- Python
+
+const PY: &str = r#"
+"""Pricing module."""
+import os.path
+import json as j
+from .money import Money, round_half as rh
+from ..core import *
+from typing import Optional
+
+__all__ = ["calculate_total", "PriceCalc"]
+__all__ += ["stream"]
+
+def calculate_total(items, tax_rate=0.18, *, currency: str = "USD") -> float:
+    """Docs."""
+    return rh(sum(i.price for i in items) * (1 + tax_rate))
+
+async def stream(a, b, /, c, *args, d, **kwargs):
+    yield a
+
+def _private():
+    return j.dumps({})
+
+def not_listed():
+    pass
+
+class PriceCalc(Base, metaclass=Meta):
+    def __init__(self, rate):
+        self.rate = rate
+
+    @staticmethod
+    def apply(x):
+        return Money(x)
+
+    def _internal(self):
+        def nested():
+            pass
+        return os.path.join("a", "b")
+
+@app.get("/prices")
+def list_prices():
+    return [calculate_total([])]
+
+@shared_task
+def nightly():
+    pass
+
+def main():
+    PriceCalc(1).apply(2)
+
+if __name__ == "__main__":
+    main()
+"#;
+
+#[test]
+fn python_definitions_and_exports() {
+    let file = parse(LanguageId::Python, PY);
+    let names = def_names(&file);
+    for expected in [
+        "calculate_total",
+        "stream",
+        "_private",
+        "not_listed",
+        "PriceCalc",
+        "PriceCalc.__init__",
+        "PriceCalc.apply",
+        "PriceCalc._internal",
+        "PriceCalc._internal.nested",
+        "list_prices",
+        "nightly",
+        "main",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    assert_eq!(def(&file, "PriceCalc.apply").role, SemanticRole::MethodDef);
+    assert_eq!(def(&file, "PriceCalc").role, SemanticRole::ClassOrStructDef);
+    // The decorated definition owns its decorators.
+    let apply = def(&file, "PriceCalc.apply");
+    assert!(file.arena.text(apply.node).starts_with("@staticmethod"));
+
+    // `__all__` (including `+=`) decides what is exported.
+    let exported = exported(&file);
+    for name in [
+        "calculate_total",
+        "stream",
+        "PriceCalc",
+        "PriceCalc.__init__",
+        "PriceCalc.apply",
+    ] {
+        assert!(
+            exported.contains(&name),
+            "{name} not exported: {exported:?}"
+        );
+    }
+    for name in ["_private", "not_listed", "PriceCalc._internal", "main"] {
+        assert!(!exported.contains(&name), "{name} wrongly exported");
+    }
+}
+
+#[test]
+fn python_exports_without_all() {
+    let file = parse(
+        LanguageId::Python,
+        "def public():\n    pass\n\ndef _hidden():\n    pass\n\nclass _Impl:\n    def run(self):\n        pass\n",
+    );
+    assert_eq!(exported(&file), ["public"]);
+}
+
+#[test]
+fn python_signatures() {
+    let file = parse(LanguageId::Python, PY);
+    let sig = def(&file, "calculate_total").signature.clone().unwrap();
+    let shape: Vec<_> = sig
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.optional))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("items", ParamKind::Positional, false),
+            ("tax_rate", ParamKind::Positional, true),
+            ("currency", ParamKind::KeywordOnly, true),
+        ]
+    );
+    assert_eq!(sig.params[2].type_text.as_deref(), Some("str"));
+    assert_eq!(sig.return_type.as_deref(), Some("float"));
+
+    let sig = def(&file, "stream").signature.clone().unwrap();
+    assert!(sig.is_async && sig.is_generator);
+    let shape: Vec<_> = sig
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("a", ParamKind::PositionalOnly),
+            ("b", ParamKind::PositionalOnly),
+            ("c", ParamKind::Positional),
+            ("args", ParamKind::Rest),
+            ("d", ParamKind::KeywordOnly),
+            ("kwargs", ParamKind::KeywordRest),
+        ]
+    );
+    // A yield inside a nested function does not make the outer one a generator.
+    let file = parse(
+        LanguageId::Python,
+        "def outer():\n    def inner():\n        yield 1\n    return inner\n",
+    );
+    assert!(!def(&file, "outer").signature.clone().unwrap().is_generator);
+    assert!(
+        def(&file, "outer.inner")
+            .signature
+            .clone()
+            .unwrap()
+            .is_generator
+    );
+}
+
+#[test]
+fn python_references() {
+    let file = parse(LanguageId::Python, PY);
+    let module = "<module>";
+    assert_ref(&file, module, "*", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::Namespace, local }
+            if module == "os.path" && local == "os")
+    });
+    assert_ref(
+        &file,
+        module,
+        "*",
+        |k| matches!(k, ReferenceKind::Import { module, local, .. } if module == "json" && local == "j"),
+    );
+    assert_ref(&file, module, "round_half", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::Named(n), local }
+            if module == ".money" && n == "round_half" && local == "rh")
+    });
+    assert_ref(&file, module, "*", |k| {
+        matches!(k, ReferenceKind::Import { module, imported: ImportedName::Namespace, .. }
+            if module == "..core")
+    });
+
+    assert_ref(&file, "calculate_total", "rh", is_call);
+    assert_ref(&file, "calculate_total", "sum", is_call);
+    assert_ref(
+        &file,
+        "_private",
+        "dumps",
+        |k| matches!(k, ReferenceKind::Call { qualifier: Some(q) } if q == "j"),
+    );
+    assert_ref(&file, "PriceCalc", "Base", |k| {
+        matches!(k, ReferenceKind::Extends)
+    });
+    assert!(!has_ref(&file, "PriceCalc", "Meta", |k| matches!(
+        k,
+        ReferenceKind::Extends
+    )));
+    assert_ref(&file, "PriceCalc.apply", "Money", is_call);
+    assert_ref(&file, "PriceCalc.apply", "staticmethod", |k| {
+        matches!(k, ReferenceKind::Decorator { qualifier: None })
+    });
+    assert_ref(
+        &file,
+        "list_prices",
+        "get",
+        |k| matches!(k, ReferenceKind::Decorator { qualifier: Some(q) } if q == "app"),
+    );
+    // The decorator's own call is not also reported as a call.
+    assert!(!has_ref(&file, "list_prices", "get", is_call));
+    assert_ref(&file, "list_prices", "calculate_total", is_call);
+    assert_ref(&file, "main", "apply", is_call);
+    assert_ref(&file, module, "main", is_call);
+}
+
+#[test]
+fn python_entry_points() {
+    let file = parse(LanguageId::Python, PY);
+    let found: Vec<_> = file
+        .entry_points
+        .iter()
+        .map(|e| (e.kind, e.symbol.as_str()))
+        .collect();
+    for expected in [
+        (EntryPointKind::HttpRoute, "list_prices"),
+        (EntryPointKind::ScheduledJob, "nightly"),
+        (EntryPointKind::Main, "main"),
+    ] {
+        assert!(found.contains(&expected), "missing {expected:?}: {found:?}");
+    }
+}
+
+#[test]
+fn duplicate_names_are_disambiguated() {
+    let file = parse(
+        LanguageId::Python,
+        "if x:\n    def f():\n        pass\nelse:\n    def f():\n        pass\n",
+    );
+    assert_eq!(def_names(&file), ["f", "f#2"]);
+}
+
+#[test]
+fn reports_serialize_to_json() {
+    let file = parse(LanguageId::Python, PY);
+    let json = serde_json::to_string(&file.references).unwrap();
+    assert!(json.contains(r#""type":"import""#), "{json}");
+}
