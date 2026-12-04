@@ -1,0 +1,11 @@
+[package]
+name = "blastree-git"
+description = "Git CLI backend for Blastree: merge-base, changed files, renames and file contents."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

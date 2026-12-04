@@ -1,0 +1,11 @@
+[package]
+name = "blastree-report"
+description = "Terminal, JSON, Markdown, SARIF 2.1.0 and GitHub annotation output for Blastree."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

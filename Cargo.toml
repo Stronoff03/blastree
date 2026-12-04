@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Internal crates are added here as `blastree-x = { path = "crates/blastree-x" }` in the
+# phase where another crate first uses them. Allowed dependency direction (SPEC §4.3):
+#   ast <- diff <- graph <- report <- cli,  git <- cli
+[workspace.dependencies]
+clap = { version = "4", features = ["derive"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }

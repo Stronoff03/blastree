@@ -1,0 +1,11 @@
+[package]
+name = "blastree-diff"
+description = "Tree matching, edit actions, symbol-level aggregation and change classification for Blastree."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true

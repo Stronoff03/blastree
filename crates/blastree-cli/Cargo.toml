@@ -1,0 +1,16 @@
+[package]
+name = "blastree-cli"
+description = "The `blastree` command-line tool: semantic diff and blast radius analysis for pull requests."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "blastree"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+
+[lints]
+workspace = true

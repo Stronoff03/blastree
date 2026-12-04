@@ -1,0 +1,11 @@
+# Build output
+/target
+
+# insta snapshot review files
+*.pending-snap
+*.snap.new
+
+# Editor and OS files
+**/*.rs.bk
+.DS_Store
+Thumbs.db

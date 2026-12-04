@@ -1,0 +1,11 @@
+[package]
+name = "blastree-ast"
+description = "Parsing, canonical IR, equivalent-syntax normalization and Merkle hashing for Blastree."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
