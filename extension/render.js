@@ -61,6 +61,11 @@ export function changeLocation(change) {
   return null;
 }
 
+/** `path:3-5`, or `path:3` for a single line. */
+export function locationLabel(path, start, end) {
+  return end > start ? `${path}:${start}-${end}` : `${path}:${start}`;
+}
+
 /** github.com link to lines of a file at a commit. */
 export function blobUrl(pr, sha, path, start, end) {
   const lines = end > start ? `#L${start}-L${end}` : `#L${start}`;
@@ -108,7 +113,7 @@ export function renderReport(container, report, context, doc = container.ownerDo
       const where = changeLocation(change);
       if (where) {
         const sha = where.side === "head" ? context.headSha : context.mergeBase;
-        const link = element(doc, "a", "location", `${where.path}:${where.start}-${where.end}`);
+        const link = element(doc, "a", "location", locationLabel(where.path, where.start, where.end));
         link.href = blobUrl(context.pr, sha, where.path, where.start, where.end);
         link.target = "_blank";
         link.rel = "noopener noreferrer";

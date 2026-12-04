@@ -6,6 +6,7 @@ import {
   changeLocation,
   evidenceLine,
   groupChanges,
+  locationLabel,
   noiseLine,
   plural,
   statsLine,
@@ -66,6 +67,11 @@ test("blob links are built from encoded parts", () => {
   const pr = { owner: "o", repo: "r" };
   assert.equal(blobUrl(pr, "abc", "src/a b.ts", 3, 5), "https://github.com/o/r/blob/abc/src/a%20b.ts#L3-L5");
   assert.equal(blobUrl(pr, "abc", "x.py", 7, 7), "https://github.com/o/r/blob/abc/x.py#L7");
+});
+
+test("location labels collapse single lines", () => {
+  assert.equal(locationLabel("a.ts", 61, 61), "a.ts:61");
+  assert.equal(locationLabel("a.ts", 2, 4), "a.ts:2-4");
 });
 
 test("evidence lines", () => {
