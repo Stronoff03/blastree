@@ -10,7 +10,7 @@ use tree_sitter::Node;
 
 use super::{
     AtomicLeaf, LanguageAdapter, NodeTreatment, Owners, SyntheticWrap, Unordered, compact_text,
-    disambiguate, qualify,
+    disambiguate, qualify, type_hash,
 };
 use crate::{
     canon,
@@ -49,6 +49,15 @@ const JS_ARROW_WRAP: SyntheticWrap = SyntheticWrap {
 };
 
 const DELIMITERS: &[&str] = &[",", ";", "(", ")", "[", "]", "{", "}"];
+
+/// Parents whose children are a list of statements.
+const STATEMENT_LISTS: &[&str] = &[
+    "program",
+    "statement_block",
+    "class_body",
+    "switch_case",
+    "switch_default",
+];
 
 const FUNCTION_VALUES: &[&str] = &[
     "arrow_function",
@@ -91,15 +100,48 @@ impl LanguageAdapter for EcmaAdapter {
         match kind {
             "string" | "number" | "regex" => NodeTreatment::Atomic,
             "parenthesized_expression" if !keeps_parentheses(node) => NodeTreatment::Unwrap,
-            "jsx_text" if canon::jsx_text(node.utf8_text(source).unwrap_or("")).is_empty() => {
+            "jsx_text" | "jsx_expression" => match jsx_text_run(node, source) {
+                JsxRun::NotText => NodeTreatment::Keep,
+                JsxRun::Head(text) if !text.is_empty() => NodeTreatment::Atomic,
+                JsxRun::Head(_) | JsxRun::Tail => NodeTreatment::Drop,
+            },
+            // `new Foo` is `new Foo()` (Prettier adds the parentheses).
+            "arguments"
+                if node.named_child_count() == 0
+                    && node.parent().is_some_and(|p| p.kind() == "new_expression") =>
+            {
                 NodeTreatment::Drop
             }
+            // A stray `;` between statements (Prettier removes it).
+            "empty_statement"
+                if node
+                    .parent()
+                    .is_some_and(|p| STATEMENT_LISTS.contains(&p.kind())) =>
+            {
+                NodeTreatment::Drop
+            }
+            // `type T = | A | B`: the leading `|` (or `&`) wraps the first
+            // member in a union of one.
+            "union_type" | "intersection_type" => NodeTreatment::Unwrap,
             _ => NodeTreatment::Keep,
         }
     }
 
-    fn atomic_leaf(&self, node: &Node<'_>, kind: &'static str, raw: &str) -> AtomicLeaf {
+    fn atomic_leaf(
+        &self,
+        node: &Node<'_>,
+        kind: &'static str,
+        raw: &str,
+        source: &[u8],
+    ) -> AtomicLeaf {
         match kind {
+            "jsx_text" | "jsx_expression" => AtomicLeaf {
+                kind: "jsx_text",
+                label: match jsx_text_run(node, source) {
+                    JsxRun::Head(text) => text,
+                    _ => String::new(),
+                },
+            },
             "string" => match canon::decode_js_string(raw) {
                 Some(value) if is_property_name(node) && canon::is_js_identifier(&value) => {
                     AtomicLeaf {
@@ -124,14 +166,6 @@ impl LanguageAdapter for EcmaAdapter {
                 kind,
                 label: raw.to_string(),
             },
-        }
-    }
-
-    fn leaf_label(&self, node: &Node<'_>, raw: &str) -> String {
-        if node.kind() == "jsx_text" {
-            canon::jsx_text(raw)
-        } else {
-            raw.to_string()
         }
     }
 
@@ -246,6 +280,59 @@ impl LanguageAdapter for EcmaAdapter {
 
 /// Parentheses around an optional chain that is itself the object of a
 /// member access or call change semantics: `(a?.b).c` is not `a?.b.c`.
+/// Where a JSX child stands in a run of adjacent text children.
+enum JsxRun {
+    NotText,
+    /// The first child of a run, with the text of the whole run.
+    Head(String),
+    /// A later child of a run; the head carries its text.
+    Tail,
+}
+
+/// JSX children that render as text: text itself, and an expression holding
+/// only a string (`{" "}`, which Prettier inserts where it breaks a line).
+/// Adjacent pieces form one run, hashed as a single text leaf, so
+/// `a <b/>` and `a{" "}` + line break + `<b/>` are the same (SPEC §6.2e).
+fn jsx_text_piece(node: &Node<'_>, source: &[u8]) -> Option<String> {
+    match node.kind() {
+        "jsx_text" => Some(canon::jsx_text(node.utf8_text(source).ok()?)),
+        "jsx_expression" if node.named_child_count() == 1 => {
+            let inner = node.named_child(0)?;
+            if inner.kind() != "string" {
+                return None;
+            }
+            canon::decode_js_string(inner.utf8_text(source).ok()?)
+        }
+        _ => None,
+    }
+}
+
+fn jsx_text_run(node: &Node<'_>, source: &[u8]) -> JsxRun {
+    let in_children = node
+        .parent()
+        .is_some_and(|p| matches!(p.kind(), "jsx_element" | "jsx_fragment"));
+    let Some(first) = in_children.then(|| jsx_text_piece(node, source)).flatten() else {
+        return JsxRun::NotText;
+    };
+    if node
+        .prev_sibling()
+        .and_then(|p| jsx_text_piece(&p, source))
+        .is_some()
+    {
+        return JsxRun::Tail;
+    }
+    let mut text = first;
+    let mut next = node.next_sibling();
+    while let Some(sibling) = next {
+        let Some(piece) = jsx_text_piece(&sibling, source) else {
+            break;
+        };
+        text.push_str(&piece);
+        next = sibling.next_sibling();
+    }
+    JsxRun::Head(text)
+}
+
 fn keeps_parentheses(node: &Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
@@ -636,12 +723,11 @@ fn signature(arena: &AstArena, function: NodeId) -> Signature {
                 .collect()
         })
         .unwrap_or_default();
-    let return_type = arena
-        .child_by_field(function, "return_type")
-        .map(|t| type_text(arena, t));
+    let return_type = arena.child_by_field(function, "return_type");
     Signature {
         params,
-        return_type,
+        return_type: return_type.map(|t| type_text(arena, t)),
+        return_type_hash: return_type.map(|t| type_hash(arena, t)),
         is_async: arena.has_token(function, "async"),
         is_generator: arena.kind(function).contains("generator") || arena.has_token(function, "*"),
     }
@@ -653,6 +739,7 @@ fn param(arena: &AstArena, id: NodeId) -> Option<Param> {
         kind,
         optional,
         type_text: None,
+        type_hash: None,
     };
     match arena.kind(id) {
         "required_parameter" | "optional_parameter" => {
@@ -670,6 +757,9 @@ fn param(arena: &AstArena, id: NodeId) -> Option<Param> {
                 type_text: arena
                     .child_by_field(id, "type")
                     .map(|t| type_text(arena, t)),
+                type_hash: arena
+                    .child_by_field(id, "type")
+                    .map(|t| type_hash(arena, t)),
             })
         }
         "identifier" => Some(simple(

@@ -146,7 +146,7 @@ pub(crate) fn build_arena(
         let raw = node.utf8_text(bytes).unwrap_or_default();
         let own_kind = names.kind(&node);
         let (kind, label, descend) = if treatment == NodeTreatment::Atomic {
-            let leaf = adapter.atomic_leaf(&node, own_kind, raw);
+            let leaf = adapter.atomic_leaf(&node, own_kind, raw, bytes);
             (leaf.kind, Some(leaf.label), false)
         } else if node.child_count() == 0 {
             (

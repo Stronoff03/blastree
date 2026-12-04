@@ -297,7 +297,8 @@ For import references, `target` is the imported name: `default`, `*` for a names
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub params: Vec<Param>,
-    pub return_type: Option<String>,   // Canonical type text (TS / Python annotation)
+    pub return_type: Option<String>,   // Type text, for messages (TS / Python annotation)
+    pub return_type_hash: Option<Hash32>, // Subtree hash of the type; compared instead of the text
     pub is_async: bool,
     pub is_generator: bool,
 }
@@ -308,6 +309,7 @@ pub struct Param {
     pub kind: ParamKind,
     pub optional: bool,                // `?` or a default value
     pub type_text: Option<String>,
+    pub type_hash: Option<Hash32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -356,8 +358,8 @@ pub trait LanguageAdapter: Send + Sync {
     /// Canonical kind name for the hash (e.g. Python `expression_list` -> `tuple`). `kind` is the node's own kind.
     fn canonical_kind(&self, kind: &'static str) -> &'static str { kind }
     /// Canonical kind and label of an atomic node (quotes, escape sequences, number base...).
-    fn atomic_leaf(&self, node: &tree_sitter::Node, kind: &'static str, raw: &str) -> AtomicLeaf;
-    /// Canonical label of an ordinary leaf token (e.g. JSX text, Python string prefix).
+    fn atomic_leaf(&self, node: &tree_sitter::Node, kind: &'static str, raw: &str, source: &[u8]) -> AtomicLeaf;
+    /// Canonical label of an ordinary leaf token (e.g. Python string prefix).
     fn leaf_label(&self, node: &tree_sitter::Node, raw: &str) -> String { raw.to_string() }
     fn synthetic_wrap(&self, node: &tree_sitter::Node, field: Option<&str>) -> Option<SyntheticWrap> { None }
     fn unordered_children(&self, kind: &str) -> Unordered { Unordered::No }
@@ -721,6 +723,11 @@ In tree-sitter, string literals are not leaves (they have `string_fragment`, `es
 | Python `a, b = c` vs `(a, b) = c` | `pattern_list` is hashed under the alias `tuple_pattern`. |
 | Order of named import/export lists: `import { b, a }`, `export { b, a }`, `from m import b, a`, `import os, sys` | Specifier children are sorted by hash (treated as an unordered set). |
 | JSX text: `<div>\n  hello\n</div>` vs `<div>hello</div>` | React's JSX whitespace rule applies: lines are trimmed at line breaks, whitespace-only lines are dropped, the rest are joined with single spaces; whitespace within a line is kept. A JSX text node left empty is dropped. |
+| JSX space kept at a line break: `<b>a</b> <i>b</i>` vs `<b>a</b>{" "}` + line break + `<i>b</i>` | A JSX expression holding only a string literal counts as text. Adjacent text children (each cleaned by the rule above) are joined and hashed as one `jsx_text` leaf. |
+| TS/JS `new Foo` vs `new Foo()` | An empty argument list of `new` is dropped. |
+| TS/JS stray `;` between statements: `a();;` vs `a();` | An `empty_statement` in a statement list is dropped (but not as the body of `if`, `for`...). |
+| TS leading `\|` or `&`: `type T = \| A \| B` vs `type T = A \| B` | A union or intersection type with a single member is replaced by that member. |
+| Python `class A():` vs `class A:` | An empty base class list is dropped. |
 
 > **Limit:** these rules cover the common transformations of Prettier and Black; a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier/Black output (§12).
 
@@ -880,7 +887,7 @@ A change's category is the **maximum** over all the rules that match it.
 | A parameter removed (with no `Rest`/`KeywordRest` in the new signature to absorb it) | Breaks |
 | The order of positional parameters changed | Breaks |
 | An optional parameter became required | Breaks |
-| A TS parameter type changed (no variance analysis; conservative) | Breaks (the evidence notes "compatibility not analyzed") |
+| A TS parameter type changed (no variance analysis; conservative; types are compared by subtree hash, so `{a: T, b: U}` and `{ a: T; b: U }` are the same type) | Breaks (the evidence notes "compatibility not analyzed") |
 | A TS explicit return type changed | Breaks |
 | Synchronous → `async` or generator (or the reverse) | Breaks |
 | Python: a parameter's kind changed (positional → keyword-only etc.) | Breaks |
@@ -1367,6 +1374,9 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
    - A file run through Prettier/Black → entirely `Cosmetic`
    - A dynamic call → `Heuristic`; an import through a barrel → `SameModule`; JSX usage → an edge
 3. **Formatter corpus:** the cosmetic detection rate is measured on real Prettier and Black output (generated offline and committed); the target is 100%.
+   - `tests/fixtures/formatters/src` holds seven hand-written TS, TSX, JS and Python files in a messy style. Each is run through Prettier or Black with two option sets (`scripts/format-corpus.mjs`; tool versions and options in that folder's README).
+   - `crates/blastree-diff/tests/formatters.rs` diffs every pair of versions (21 pairs): every change must be `Cosmetic`, and no line may count as semantic.
+   - Its first run found 27 false findings. They led to the rules for `{" "}` in JSX, `new Foo`, stray `;`, leading `|`/`&`, `class A():` (§6.2e), and to comparing signature types by hash (§6.8). The rate is now 100%.
 4. **Determinism test:** the same analysis runs twice, and on Linux and Windows; the outputs must be byte-for-byte equal. The end-to-end tests (`crates/blastree-cli/tests/analyze.rs`) set up real git repositories under `CARGO_TARGET_TMPDIR`: base is committed to `main`, head to `feature`; author, date and git configuration are fixed (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), so commit SHAs and snapshots are the same on every machine. Files are written anew rather than with `fs::copy`: on Windows a copy keeps the source file's modification time, and a same-sized change then looks unchanged to the git index.
 5. **Schema validation:** the SARIF output is validated against the official 2.1.0 schema, the JSON output against the `schema_version: 1` contract.
 6. **Real pull request regression set:** at least 10 real refactoring/bug fix pull requests from open source TypeScript and Python repositories; the false positive rate is measured. Target: a `BreakingApi` false positive rate < 5%.

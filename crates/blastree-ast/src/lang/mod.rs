@@ -7,7 +7,7 @@ use tree_sitter::Node;
 
 use crate::{
     symbols::{EntryPointHint, MODULE_SYMBOL, SymbolDef, SymbolReference},
-    types::{AstArena, LanguageId, NodeId, SemanticRole, TriviaKind},
+    types::{AstArena, Hash32, LanguageId, NodeId, SemanticRole, TriviaKind},
 };
 
 /// What the IR builder does with a tree-sitter node (SPEC §6.2).
@@ -66,8 +66,14 @@ pub trait LanguageAdapter: Send + Sync {
     }
 
     /// Canonical kind and label of a node whose treatment is `Atomic`.
-    /// `kind` is the node's own kind.
-    fn atomic_leaf(&self, node: &Node<'_>, kind: &'static str, raw: &str) -> AtomicLeaf;
+    /// `kind` is the node's own kind; `raw` its text within `source`.
+    fn atomic_leaf(
+        &self,
+        node: &Node<'_>,
+        kind: &'static str,
+        raw: &str,
+        source: &[u8],
+    ) -> AtomicLeaf;
 
     /// Canonical label of an ordinary leaf token.
     fn leaf_label(&self, _node: &Node<'_>, raw: &str) -> String {
@@ -154,6 +160,17 @@ pub(crate) fn disambiguate(defs: &mut [SymbolDef]) {
 
 /// Source text of a node with formatting removed: whitespace is dropped,
 /// except one space between two word characters (`keyof T`, `typeof x`).
+/// Hash of a type: of the type inside a TS `type_annotation` (whose `:`
+/// differs between positions), else of the node itself.
+pub(crate) fn type_hash(arena: &AstArena, id: NodeId) -> Hash32 {
+    let inner = if arena.kind(id) == "type_annotation" {
+        arena.named_children(id).next().unwrap_or(id)
+    } else {
+        id
+    };
+    arena.node(inner).subtree_hash
+}
+
 pub(crate) fn compact_text(arena: &AstArena, id: NodeId) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut out = String::new();

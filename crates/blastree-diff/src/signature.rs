@@ -1,6 +1,6 @@
 //! Signature compatibility of exported functions and methods (SPEC §6.8).
 
-use blastree_ast::{LanguageId, Param, ParamKind, Signature};
+use blastree_ast::{Hash32, LanguageId, Param, ParamKind, Signature};
 
 /// Descriptions of every incompatible difference; empty when callers of the
 /// old signature keep working.
@@ -80,8 +80,8 @@ fn ecmascript(old: &Signature, new: &Signature, out: &mut Vec<String>) {
                 if o.optional && !n.optional {
                     out.push(format!("parameter `{}` is no longer optional", n.name));
                 }
-                if let (Some(a), Some(b)) = (&o.type_text, &n.type_text)
-                    && a != b
+                if let Some((a, b)) =
+                    type_changed((&o.type_text, o.type_hash), (&n.type_text, n.type_hash))
                 {
                     out.push(format!(
                         "type of parameter `{}` changed from `{a}` to `{b}` (compatibility not analyzed)",
@@ -99,9 +99,10 @@ fn ecmascript(old: &Signature, new: &Signature, out: &mut Vec<String>) {
     if has(&old.params, ParamKind::Rest) && !new_rest {
         out.push("rest parameter removed".to_string());
     }
-    if let (Some(a), Some(b)) = (&old.return_type, &new.return_type)
-        && a != b
-    {
+    if let Some((a, b)) = type_changed(
+        (&old.return_type, old.return_type_hash),
+        (&new.return_type, new.return_type_hash),
+    ) {
         out.push(format!("return type changed from `{a}` to `{b}`"));
     }
 }
@@ -191,6 +192,21 @@ fn python(old: &Signature, new: &Signature, out: &mut Vec<String>) {
     }
 }
 
+type TypeRef<'a> = (&'a Option<String>, Option<Hash32>);
+
+/// Both types' texts when both are given and differ. Hashes decide when both
+/// sides have one: the texts differ by formatting alone (SPEC §6.8).
+fn type_changed<'a>(old: TypeRef<'a>, new: TypeRef<'a>) -> Option<(&'a str, &'a str)> {
+    let (Some(a), Some(b)) = (old.0, new.0) else {
+        return None;
+    };
+    let differ = match (old.1, new.1) {
+        (Some(x), Some(y)) => x != y,
+        _ => a != b,
+    };
+    differ.then_some((a.as_str(), b.as_str()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -201,6 +217,7 @@ mod tests {
             kind,
             optional,
             type_text: ty.map(Into::into),
+            type_hash: None,
         }
     }
 

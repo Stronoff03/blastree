@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::types::{NodeId, SemanticRole, Span};
+use crate::types::{Hash32, NodeId, SemanticRole, Span};
 
 /// Qualified name used for code that is not inside any definition.
 pub const MODULE_SYMBOL: &str = "<module>";
@@ -85,8 +85,11 @@ pub struct SymbolReference {
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct Signature {
     pub params: Vec<Param>,
-    /// Canonical type text.
+    /// Type text, for messages.
     pub return_type: Option<String>,
+    /// Subtree hash of the return type: compared instead of the text, so
+    /// `{a: T, b: U}` and `{ a: T; b: U }` are the same type.
+    pub return_type_hash: Option<Hash32>,
     pub is_async: bool,
     pub is_generator: bool,
 }
@@ -97,8 +100,10 @@ pub struct Param {
     pub kind: ParamKind,
     /// Has a default value or is marked optional with `?`.
     pub optional: bool,
-    /// Canonical type text.
+    /// Type text, for messages.
     pub type_text: Option<String>,
+    /// Subtree hash of the type, compared instead of the text.
+    pub type_hash: Option<Hash32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -4,7 +4,7 @@ use tree_sitter::Node;
 
 use super::{
     AtomicLeaf, LanguageAdapter, NodeTreatment, Owners, Unordered, compact_text, disambiguate,
-    qualify,
+    qualify, type_hash,
 };
 use crate::{
     canon,
@@ -65,6 +65,15 @@ impl LanguageAdapter for PythonAdapter {
             "string" if !has_child_kind(node, "interpolation") => NodeTreatment::Atomic,
             "integer" | "float" => NodeTreatment::Atomic,
             "parenthesized_expression" => NodeTreatment::Unwrap,
+            // `class A():` is `class A:` (Black removes the parentheses).
+            "argument_list"
+                if node.named_child_count() == 0
+                    && node
+                        .parent()
+                        .is_some_and(|p| p.kind() == "class_definition") =>
+            {
+                NodeTreatment::Drop
+            }
             _ => NodeTreatment::Keep,
         }
     }
@@ -78,7 +87,13 @@ impl LanguageAdapter for PythonAdapter {
         }
     }
 
-    fn atomic_leaf(&self, _node: &Node<'_>, kind: &'static str, raw: &str) -> AtomicLeaf {
+    fn atomic_leaf(
+        &self,
+        _node: &Node<'_>,
+        kind: &'static str,
+        raw: &str,
+        _source: &[u8],
+    ) -> AtomicLeaf {
         match kind {
             "string" => AtomicLeaf {
                 kind: "string",
@@ -419,6 +434,9 @@ fn signature(arena: &AstArena, function: NodeId) -> Signature {
         return_type: arena
             .child_by_field(function, "return_type")
             .map(|t| arena.canonical_text(t)),
+        return_type_hash: arena
+            .child_by_field(function, "return_type")
+            .map(|t| type_hash(arena, t)),
         is_async: arena.has_token(function, "async"),
         is_generator: arena
             .child_by_field(function, "body")
@@ -431,6 +449,9 @@ fn param(arena: &AstArena, id: NodeId) -> Option<Param> {
     let type_text = arena
         .child_by_field(id, "type")
         .map(|t| arena.canonical_text(t));
+    let type_hash = arena
+        .child_by_field(id, "type")
+        .map(|t| type_hash(arena, t));
     let (name, kind, optional) = match arena.kind(id) {
         "identifier" => (label(id)?, ParamKind::Positional, false),
         "default_parameter" | "typed_default_parameter" => (
@@ -458,6 +479,7 @@ fn param(arena: &AstArena, id: NodeId) -> Option<Param> {
         kind,
         optional,
         type_text,
+        type_hash,
     })
 }
 

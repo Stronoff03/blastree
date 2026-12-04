@@ -287,7 +287,8 @@ Import referanslarında `target` içe aktarılan addır: `default`, isim alanı 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Signature {
     pub params: Vec<Param>,
-    pub return_type: Option<String>,   // Kanonik tip metni (TS / Python annotation)
+    pub return_type: Option<String>,   // Mesajlar için tip metni (TS / Python annotation)
+    pub return_type_hash: Option<Hash32>, // Tipin alt ağaç hash'i; metin yerine bu karşılaştırılır
     pub is_async: bool,
     pub is_generator: bool,
 }
@@ -298,6 +299,7 @@ pub struct Param {
     pub kind: ParamKind,
     pub optional: bool,                // `?` veya default değer var
     pub type_text: Option<String>,
+    pub type_hash: Option<Hash32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -346,8 +348,8 @@ pub trait LanguageAdapter: Send + Sync {
     /// Hash için kanonik tür adı (ör. Python `expression_list` -> `tuple`). `kind` düğümün kendi türüdür.
     fn canonical_kind(&self, kind: &'static str) -> &'static str { kind }
     /// Atomic düğümün kanonik türü ve etiketi (tırnak, kaçış dizisi, sayı tabanı...).
-    fn atomic_leaf(&self, node: &tree_sitter::Node, kind: &'static str, raw: &str) -> AtomicLeaf;
-    /// Sıradan yaprak token'ın kanonik etiketi (ör. JSX metni, Python string öneki).
+    fn atomic_leaf(&self, node: &tree_sitter::Node, kind: &'static str, raw: &str, source: &[u8]) -> AtomicLeaf;
+    /// Sıradan yaprak token'ın kanonik etiketi (ör. Python string öneki).
     fn leaf_label(&self, node: &tree_sitter::Node, raw: &str) -> String { raw.to_string() }
     fn synthetic_wrap(&self, node: &tree_sitter::Node, field: Option<&str>) -> Option<SyntheticWrap> { None }
     fn unordered_children(&self, kind: &str) -> Unordered { Unordered::No }
@@ -704,6 +706,11 @@ Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_
 | Python `a, b = c` vs `(a, b) = c` | `pattern_list` türü `tuple_pattern` takma adıyla hash'lenir. |
 | İsimli import/export listesi sırası: `import { b, a }`, `export { b, a }`, `from m import b, a`, `import os, sys` | Belirtici (specifier) çocukları hash'e göre sıralanır (sırasız küme olarak ele alınır). |
 | JSX metni: `<div>\n  hello\n</div>` vs `<div>hello</div>` | React'in JSX boşluk kuralı uygulanır: satırlar satır sonlarında kırpılır, yalnızca boşluktan oluşan satırlar atılır, kalanlar tek boşlukla birleştirilir; satır içi boşluklar korunur. Boş kalan JSX metin düğümü atılır. |
+| Satır sonunda korunan JSX boşluğu: `<b>a</b> <i>b</i>` vs `<b>a</b>{" "}` + satır sonu + `<i>b</i>` | Yalnızca bir string literal içeren JSX ifadesi metin sayılır. Yan yana metin çocukları (her biri yukarıdaki kuralla temizlenmiş) birleştirilir ve tek bir `jsx_text` yaprağı olarak hash'lenir. |
+| TS/JS `new Foo` vs `new Foo()` | `new`'in boş argüman listesi atılır. |
+| TS/JS deyimler arasındaki fazladan `;`: `a();;` vs `a();` | Deyim listesindeki `empty_statement` atılır (`if`, `for`... gövdesi olarak değil). |
+| TS baştaki `\|` veya `&`: `type T = \| A \| B` vs `type T = A \| B` | Tek üyeli birleşim (union) veya kesişim (intersection) tipi o üyeyle değiştirilir. |
+| Python `class A():` vs `class A:` | Boş üst sınıf listesi atılır. |
 
 > **Sınır:** Bu kurallar Prettier ve Black'in yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier/Black çıktılarından oluşan bir test korpusu ile ölçülür (§12).
 
@@ -849,7 +856,7 @@ Bir değişikliğin kategorisi, kendisine uyan tüm kuralların **maksimumudur**
 | Parametre silindi (yeni imzada onu yutacak `Rest`/`KeywordRest` yoksa) | Kırar |
 | Konumsal parametrelerin sırası değişti | Kırar |
 | Opsiyonel parametre zorunlu oldu | Kırar |
-| TS parametre tipi değişti (varyans analizi yapılmaz; ihtiyatlı) | Kırar (kanıtta "uyumluluk analiz edilmedi" notu) |
+| TS parametre tipi değişti (varyans analizi yapılmaz; ihtiyatlı; tipler alt ağaç hash'iyle karşılaştırılır, yani `{a: T, b: U}` ile `{ a: T; b: U }` aynı tiptir) | Kırar (kanıtta "uyumluluk analiz edilmedi" notu) |
 | TS açık dönüş tipi değişti | Kırar |
 | Senkron → `async` veya generator (ya da tersi) | Kırar |
 | Python: parametre türü değişti (konumsal → keyword-only vb.) | Kırar |
@@ -1336,6 +1343,9 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - Prettier/Black'ten geçirilmiş dosya → tamamı `Cosmetic`
    - Dinamik çağrı → `Heuristic`; barrel üzerinden import → `SameModule`; JSX kullanımı → kenar
 3. **Formatlayıcı korpusu:** Gerçek Prettier ve Black çıktıları (çevrimdışı üretilip commit'lenmiş) üzerinde kozmetik tespit oranı ölçülür; hedef %100.
+   - `tests/fixtures/formatters/src` dağınık biçimde elle yazılmış yedi TS, TSX, JS ve Python dosyası içerir. Her biri iki ayar setiyle Prettier'dan veya Black'ten geçirilir (`scripts/format-corpus.mjs`; araç sürümleri ve ayarlar o klasörün README'sinde).
+   - `crates/blastree-diff/tests/formatters.rs` her sürüm çiftini karşılaştırır (21 çift): her değişiklik `Cosmetic` olmalı, hiçbir satır semantik sayılmamalıdır.
+   - İlk çalıştırma 27 yanlış bulgu buldu. Bunlardan JSX'te `{" "}`, `new Foo`, fazladan `;`, baştaki `|`/`&`, `class A():` kuralları (§6.2e) ve imza tiplerinin hash ile karşılaştırılması (§6.8) doğdu. Oran artık %100.
 4. **Determinizm testi:** Aynı analiz iki kez ve Linux/Windows'ta çalıştırılır; çıktılar bayt-bayt eşit olmalıdır. Uçtan uca testler (`crates/blastree-cli/tests/analyze.rs`) `CARGO_TARGET_TMPDIR` altında gerçek git repoları kurar: base `main`'e, head `feature`'a commit'lenir; yazar, tarih ve git konfigürasyonu sabitlenir (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), böylece commit SHA'ları ve snapshot'lar her makinede aynıdır. Dosyalar `fs::copy` ile değil yeniden yazılarak oluşturulur: Windows'ta kopya kaynak dosyanın değiştirilme zamanını korur ve aynı boyutlu bir değişiklik git index'ine değişmemiş görünür.
 5. **Şema doğrulama:** SARIF çıktısı resmi 2.1.0 şemasına, JSON çıktısı `schema_version: 1` sözleşmesine karşı doğrulanır.
 6. **Gerçek PR regresyon seti:** Açık kaynak TypeScript ve Python repolarından en az 10 gerçek refactor/bugfix PR'ı; yanlış pozitif oranı ölçülür. Hedef: `BreakingApi` yanlış pozitif oranı < %5.

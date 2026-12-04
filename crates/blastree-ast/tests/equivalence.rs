@@ -62,11 +62,39 @@ fn ecmascript_equivalent_spellings() {
             "// leading comment\nfunction add(a, b) { /* inline */ return a + b; } // trailing",
             "function add(a, b) {\n    return a + b;\n}",
         ),
+        // Found with the formatter corpus (SPEC §12.3).
+        ("const r = new Router;", "const r = new Router();"),
+        ("a();;\nb();", "a();\nb();"),
+        ("function f() { a();; }", "function f() { a(); }"),
     ];
     for language in ECMA {
         for (a, b) in pairs {
             assert_same(language, a, b);
         }
+    }
+}
+
+#[test]
+fn typescript_type_spellings() {
+    let pairs = [
+        ("type R = | A | B;", "type R = A | B;"),
+        ("type R = & A & B;", "type R = A & B;"),
+        ("let x: | A | B | undefined;", "let x: A | B | undefined;"),
+        (
+            "type T = { a: string, b: number };",
+            "type T = { a: string; b: number };",
+        ),
+        (
+            "type T = {\n  a: string\n  b: number\n};",
+            "type T = { a: string; b: number };",
+        ),
+    ];
+    for language in [LanguageId::TypeScript, LanguageId::Tsx] {
+        for (a, b) in pairs {
+            assert_same(language, a, b);
+        }
+        assert_differ(language, "type R = A | B;", "type R = A & B;");
+        assert_differ(language, "type R = A | B;", "type R = B;");
     }
 }
 
@@ -117,11 +145,34 @@ fn jsx_whitespace_is_normalized() {
         "const el = <div>hello</div>;",
         "const el = <div>hello world</div>;",
     );
+    // Prettier keeps a space at a line break as `{" "}`.
+    assert_same(
+        LanguageId::Tsx,
+        "const el = <p><b>a</b> <i>b</i> of {n}</p>;",
+        "const el = (\n  <p>\n    <b>a</b>{\" \"}\n    <i>b</i> of{\" \"}\n    {n}\n  </p>\n);",
+    );
+    assert_same(
+        LanguageId::Tsx,
+        "const el = <p>a b</p>;",
+        "const el = <p>a{' '}b</p>;",
+    );
+    assert_differ(
+        LanguageId::Tsx,
+        "const el = <p><b>a</b> <i>b</i></p>;",
+        "const el = <p><b>a</b><i>b</i></p>;",
+    );
+    assert_differ(
+        LanguageId::Tsx,
+        "const el = <p>{\" \"}</p>;",
+        "const el = <p>{s}</p>;",
+    );
 }
 
 #[test]
 fn ecmascript_different_meanings() {
     let pairs = [
+        ("y = new Foo;", "y = new Foo(a);"),
+        ("if (a); b();", "if (a) b();"),
         ("y = (a + b) * c;", "y = a + b * c;"),
         ("y = (a?.b).c;", "y = a?.b.c;"),
         ("y = (a?.b)();", "y = a?.b();"),
@@ -171,6 +222,8 @@ fn python_equivalent_spellings() {
         ("from m import b, a", "from m import a, b"),
         ("import os, sys", "import sys, os"),
         ("foo(a,\n    b)  # note\n", "foo(a, b)\n"),
+        // Found with the formatter corpus (SPEC §12.3).
+        ("class A():\n    pass\n", "class A:\n    pass\n"),
     ];
     for (a, b) in pairs {
         assert_same(LanguageId::Python, a, b);
@@ -199,6 +252,7 @@ fn python_different_meanings() {
             "def f():\n    x = 1\n",
         ),
         ("x = (1,)", "x = (1)"),
+        ("class A(B):\n    pass\n", "class A:\n    pass\n"),
         ("x = a[1:]", "x = a[:1]"),
     ];
     for (a, b) in pairs {
