@@ -7,10 +7,19 @@ publish.workspace = true
 
 [features]
 default = ["parallel"]
-# Parallel indexing with rayon. Disabled for WebAssembly builds (SPEC §4.3).
-parallel = []
+# Parallel reference resolution with rayon. Disabled for WebAssembly builds (SPEC §4.3).
+parallel = ["dep:rayon"]
 
 [dependencies]
+blastree-ast.workspace = true
+blastree-diff.workspace = true
+globset.workspace = true
+rayon = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
 
 [lints]
 workspace = true

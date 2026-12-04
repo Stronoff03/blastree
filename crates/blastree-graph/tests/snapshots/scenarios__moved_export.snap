@@ -1,0 +1,26 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+src/pages/home.ts::homeUrl -> src/strings.ts::slugify [exact]
+src/pages/post.ts::postUrl -> src/utils.ts::slugify (ghost) [exact]
+--- entry points ---
+--- changes ---
+structural updated `<module>` in src/pages/home.ts #134cf4f1da9dc19c
+    - import_changed (structural): `"../utils"` -> `"../strings"`
+breaking_api cross_file_moved `slugify` in src/strings.ts (from src/utils.ts) #837737daa7eb82c4
+    - dangling_reference (breaking_api): `slugify` is still referenced from src/pages/post.ts:1, src/pages/post.ts:4
+--- blast radius ---
+src/strings.ts::slugify #837737daa7eb82c4
+  definite:
+    hop 1 src/pages/home.ts::homeUrl L3 [exact] via homeUrl <- slugify
+    hop 1 src/pages/post.ts::postUrl L3 [exact] via postUrl <- slugify
+  possible:
+  dangling:
+    src/pages/post.ts:1:1
+    src/pages/post.ts:4:20
+--- risk ---
+breaking_change x1: +25
+direct_caller x2: +8
+score 33 (medium); unresolved dynamic calls 0, unresolved imports 0

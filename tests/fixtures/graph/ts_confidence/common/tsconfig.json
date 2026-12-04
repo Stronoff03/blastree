@@ -1,0 +1,7 @@
+{
+  // Path aliases used by src/alias.ts.
+  "compilerOptions": {
+    "baseUrl": ".",
+    "paths": { "@app/*": ["src/*"] },
+  },
+}

@@ -1,0 +1,14 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+src/pages/post.ts::postUrl -> src/strings.ts::slugify [same_module]
+--- entry points ---
+--- changes ---
+structural cross_file_moved `slugify` in src/strings.ts (from src/utils.ts) #14346af873d9b25f
+structural updated `<module>` in src/utils.ts #9fdebc0b2885a2b1
+    - export_changed (structural): added `export { slugify } from "./strings";`
+--- blast radius ---
+--- risk ---
+score 0 (low); unresolved dynamic calls 0, unresolved imports 0

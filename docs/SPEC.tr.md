@@ -124,7 +124,7 @@ blastree/
 | :--- | :--- | :--- | :--- |
 | `blastree-ast` | Dil seçimi, parse, IR inşası, kanonikleştirme, Merkle hash, sembol/referans/imza çıkarımı, dosya politikası (saf fonksiyonlar) | `tree-sitter`, `tree-sitter-typescript`, `tree-sitter-javascript`, `tree-sitter-python`, `blake3`, `serde` | Evet* |
 | `blastree-diff` | Eşleme, aksiyon türetme, sembol toplama, sınıflandırma, satır atfı | `blastree-ast`, `similar`, `blake3`, `serde` | Evet* |
-| `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `petgraph`, `globset`, `rustc-hash`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
+| `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `globset`, `serde`, `serde_json`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
 | `blastree-git` | git CLI çağrıları, merge-base, rename tespiti, içerik okuma, çalışma ağacı modu | `globset` (+ `std::process`) | Hayır |
 | `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-diff`, `blastree-graph`, `serde_json` | Evet |
 | `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon, GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `ureq` (rustls), `tracing`, `tracing-subscriber` | Hayır |
@@ -516,9 +516,53 @@ pub struct BlastRadius {
     pub dangling_references: Vec<Location>, // §7.4
 }
 
+/// `line` ve `col` 1 tabanlıdır (SARIF ile aynı).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Location { pub file_path: String, pub line: u32, pub col: u32 }
+
+/// Risk skorunun bir kalemi (§7.7). `points` test kapsamı indirimi ve 100 tavanı için negatiftir.
+pub struct RiskTerm { pub kind: RiskTermKind, pub count: u32, pub points: i32 }
+pub enum RiskTermKind {
+    BreakingChange, BehavioralChange, DirectCaller, IndirectCaller,
+    PossibleDirectCaller, PossibleIndirectCaller, EntryPoint, TestCoverage, Cap,
+}
 ```
+
+**Giriş ve çıkış.** `blastree-graph` dosya sistemine dokunmaz; her şeyi bellekte alır:
+
+```rust
+pub struct GraphInput<'a> {
+    pub head: &'a [&'a ParsedFile],      // head ağacındaki tüm desteklenen kaynak dosyalar
+    pub base: &'a [&'a ParsedFile],      // PR'ın değiştirdiği/sildiği dosyaların base sürümleri
+    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json (head)
+}
+
+pub struct GraphOptions {
+    pub max_depth: u32,                  // 5
+    pub heuristic_candidate_limit: usize,// 5
+    pub stoplist_extra: Vec<String>,
+    pub test_patterns: Option<Vec<String>>,   // None: §7.6 varsayılanları
+    pub entry_points: EntryPointConfig,       // files / decorators / call_patterns
+    pub tsconfig: Option<String>,             // None: tsconfig.json, yoksa jsconfig.json
+    pub python_source_roots: Option<Vec<String>>, // None: kök + (varsa) src
+}
+
+pub struct GraphResult {
+    pub changes: Vec<SemanticChange>,    // §7.4 yükseltmeleri uygulanmış, yeniden sıralanmış, yeni kimlikli
+    pub blast_radius: Vec<BlastRadius>,  // tohum başına bir kayıt, değişiklik sırasıyla
+    pub dangling: Vec<DanglingGroup>,    // head'in hâlâ başvurduğu tüm base-only semboller
+    pub risk: RiskAssessment,
+    pub unresolved_dynamic_calls: u32,
+    pub unresolved_imports: u32,         // hiçbir dosyaya çözülmeyen göreli import'lar
+    pub warnings: Vec<String>,
+}
+
+pub fn build_graph(input: &GraphInput, options: &GraphOptions) -> Result<CallGraph, GraphError>;
+pub fn analyze(input: &GraphInput, diff: &DiffResult, options: &GraphOptions) -> Result<GraphResult, GraphError>;
+pub fn risk_score(inputs: &RiskInputs) -> RiskAssessment; // §7.7, saf fonksiyon
+```
+
+Kategori kimliğe dahil olduğu için (§6.6), kategorisi yükseltilen değişikliklerin kimlikleri `blastree_diff::finalize_changes` ile yeniden hesaplanır. `GraphError` yalnızca geçersiz bir test veya giriş noktası glob'u için döner.
 
 ### 5.7. Üst Düzey Rapor Modeli (JSON şema v1)
 
@@ -678,7 +722,7 @@ $$\text{Dice}(u, v) = \frac{2 \cdot |\{(x, y) \in M : x \in \text{desc}(u),\ y \
 - `Dice >= 0.5` olan en yüksek skorlu aday eşlenir. **Tanım düğümleri için ek kısıt:** sembol adları farklıysa eşik `0.75`'tir (yeniden adlandırma tespiti; daha düşük benzerlikte iki ayrı fonksiyon sayılır). Kökler her zaman eşlenir.
 - **Recovery:** Eşlenen her `(u, v)` çifti için eşlenmemiş çocuklar üç geçişte, sırayla, en uzun ortak altdizi (LCS) ile eşlenir: (1) aynı `subtree_hash`, (2) aynı `canonical_kind` + aynı `label`, (3) aynı `canonical_kind`. Bu adım olmadan `>` → `>=` veya `foo` → `bar` gibi yaprak değişiklikleri `Updated` yerine silme+ekleme olarak görünürdü.
   - (3)'teki "aynı tür" kuralı anonim token'lar için genişletilir: aynı alan adındaki (`operator`, `kind`...) iki anonim yaprak uyumlu sayılır. `>` ve `>=` tree-sitter'da farklı türlerdir; bu kural olmadan operatör değişikliği `Updated` olamazdı.
-  - (2) ve (3)'te tanım düğümleri yalnızca aynı adlı bir tanımla eşlenir. Yeniden adlandırma tespiti yalnızca Dice eşiğiyle (`0.75`) yapılır; aksi halde birbirinin yerine eklenip silinen iki küçük fonksiyon yanlışlıkla `Renamed` olurdu.
+  - (2) ve (3)'te tanım düğümleri yalnızca aynı adlı bir tanımla eşlenir. Yeniden adlandırma tespiti yalnızca Dice eşiğiyle (`0.75`) yapılır; aksi halde birbirinin yerine eklenip silinen iki küçük fonksiyon yanlışlıkla `Renamed` olurdu. Tanım sarmalayıcıları (§6.6) sardıkları tanımların adlarını taşır: `export function slugify` sarmalayıcısı, `export { slugify } from "./strings"` re-export'uyla veya başka bir fonksiyonun `export`'uyla eşlenmez.
   - (2) ve (3) ile eşlenen çiftlere recovery özyinelemeli uygulanır.
 
 **Faz D — PR geneli benzerlik tabanlı taşıma (`CrossFileMovedAndUpdated`):**
@@ -818,10 +862,13 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 
 ### 7.1. İndeksleme
 
-- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz.
-- Her dosyadan `SymbolDef` ve `SymbolReference` listeleri `rayon` ile paralel çıkarılır (`parallel` özelliği). Değişmemiş dosyalar bir kez parse edilir; değişen dosyalar için diff aşamasında üretilen head arenası yeniden kullanılır.
+- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz. `package.json`, `tsconfig.json` ve `jsconfig.json` dosyaları da metin olarak `project_files` içinde gelir.
+- Dosyalar `blastree-graph`'a parse edilmiş (`ParsedFile`) olarak gelir; değişmemiş dosyalar bir kez parse edilir, değişen dosyalar için diff aşamasında üretilen head ayrıştırması yeniden kullanılır. Referans çözümleme dosya başına `rayon` ile paralel yapılır (`parallel` özelliği); sonuçlar dosya yolu sırasıyla birleştirilir.
 
-**Graf:** `petgraph::DiGraph<SymbolKey, EdgeConfidence>`. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer olarak kullanır)" demektir.
+**Graf:** Kendi sıkıştırılmış komşuluk listesi (düğüm indeksleri, `BTreeMap` ile tekilleştirilmiş kenarlar, her düğümün çağırıcıları anahtar sırasıyla). `petgraph` gerekmez: graf yalnızca gelen kenarlarda BFS için kullanılır ve deterministik sıra elle korunur. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer olarak kullanır)" demektir.
+
+- Kenarlar yalnızca **kullanım** referanslarından (`Call`, `New`, `JsxElement`, `Decorator`, `ValueRef`, `Extends`) çıkar. `Import`/`ReExport` referansları kenar değildir (aksi halde her dosyanın `<module>`'ü içe aktardığı her sembolün çağırıcısı olurdu); yalnızca bağlama (binding) tablosunu, sarkan referans tespitini ve test kapsamını besler.
+- Kendine giden kenarlar (özyineleme) eklenmez.
 
 - Düğümler nitelikli adlarla tekilleşir: aynı dosyadaki `A.render` ve `B.render` ayrı düğümlerdir.
 - Her dosyanın bir `<module>` düğümü vardır (modül seviyesi çağrılar ve route kayıtları buradan çıkar).
@@ -843,6 +890,12 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 4. `import pkg.mod as m` ardından `m.f()` → nitelikli çağrı olarak çözümlenir.
 5. `__init__.py` üzerinden yeniden dışa açılan adlar barrel gibi izlenir.
 
+**Uygulama ayrıntıları**
+- `paths` desenleri en fazla bir `*` içerir; birden çok desen uyarsa tsc gibi en uzun önekli desen kazanır. Hedefler `baseUrl`'e, `baseUrl` yoksa `paths`'i tanımlayan tsconfig'in dizinine göredir. `extends` yalnızca repo içi göreli yollar için izlenir (en fazla 10 seviye; dizi biçiminde son eleman en yakın temeldir); `@tsconfig/node18` gibi paket temelleri yok sayılır. Ayrıştırılamayan bir tsconfig uyarıya dönüşür.
+- Python: `import a.b` yerel olarak `a`'yı bağlar; `a.b.f()` çağrısı `a` paketinden `b` alt modülüne iner. `__init__.py`'si olmayan dizinler isim alanı paketi (namespace package) sayılır. Bir modülde ad aranırken sıra: alt modül, modül seviyesi tanım, o modüldeki import bağlaması (dolaylı adım), `from m import *` modülleri (dolaylı adım).
+- Barrel, Python import zinciri ve kalıtım dahil her dolaylı adım en fazla 5 seviye izlenir.
+- Hiçbir dosyaya çözülemeyen **göreli** import'lar `unresolved_imports` olarak sayılır; göreli olmayanlar harici paket kabul edilir ve sayılmaz.
+
 ### 7.3. Kenar Çözümleme ve Güven Seviyeleri
 
 | Referans biçimi | Çözümleme | Güven |
@@ -857,7 +910,15 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 | `obj.foo()` — `obj`'nin tipi bilinmiyor | Repo genelinde `foo` adlı metotlar | `Heuristic` |
 | Niteliksiz `foo()`, yukarıdakilerle çözülemedi, repo genelinde birden çok `foo` | Ad eşleşmesi | `Heuristic` |
 
-**Heuristic patlaması koruması:** Aday sayısı `graph.heuristic_candidate_limit`'i (varsayılan 5) aşan veya ad stoplist'inde olan (`get`, `set`, `map`, `filter`, `push`, `then`, `catch`, `toString`, `append`, `update`, `__init__`... + `graph.stoplist_extra`) dinamik çağrılar için kenar oluşturulmaz; sayıları `stats.unresolved_dynamic_calls`'a eklenir.
+**Heuristic patlaması koruması:** Aday sayısı `graph.heuristic_candidate_limit`'i (varsayılan 5) aşan veya ad stoplist'inde olan (`get`, `set`, `map`, `filter`, `push`, `then`, `catch`, `toString`, `append`, `update`, `__init__`... + `graph.stoplist_extra`) dinamik çağrılar için kenar oluşturulmaz; sayıları `stats.unresolved_dynamic_calls`'a eklenir. Repoda hiç adayı olmayan çağrılar (`console.log`, `JSON.parse`, yerleşik `print`) sayılmaz: onlar çözülemeyen değil, repo dışı çağrılardır.
+
+**Nitelikli adların çözümü:** `a.b.c.f()` soldan sağa çözülür. İlk segment: `this`/`self`/`cls` → çevreleyen sınıf; `super` → çevreleyen sınıfın ilk çözülen üst sınıfı (dolaylı); diğerleri → aynı dosyadaki tanım veya import bağlaması. Sonraki her segment bir modülün export'u/alt modülü veya bir sınıfın üyesidir (üst sınıflardan gelen üye dolaylı sayılır). Zincirin herhangi bir yerinde dolaylı adım varsa güven `SameModule`, yoksa `Exact` olur.
+
+**Heuristic'e düşme koşulları:**
+- Yalnızca çağrı biçimindeki referanslar (`Call`, `New`, `JsxElement`, `Decorator`) heuristic eşleşmeye girer. `ValueRef` ve `Extends` çözülemezse kenar üretmez; aksi halde argüman olarak geçen her yerel değişken aynı adlı fonksiyonlara bağlanırdı.
+- Nesnenin tipi bilinmeyen nitelikli çağrılar (`obj.foo()`, `this.repo.save()`, `make().run()`) repo genelinde `foo` adlı **metotlara**; niteliksiz çözülemeyen çağrılar başka dosyalardaki aynı adlı **üst düzey** fonksiyon/sınıflara bağlanır.
+- Ad veya niteleyicinin ilk segmenti repo dışı bir modülden import edilmişse (`import axios from "axios"; axios.get()`) heuristic denenmez.
+- Repodaki bir modül çözüldüğü halde adı sağlamıyorsa (ve base'de de yoksa) heuristic denenmez.
 
 > TS/JS ve Python'da bir dosyadaki fonksiyon, başka bir dosyadan import edilmeden çağrılamaz. Bu yüzden `SameModule`, taslaktaki "aynı klasörde ad eşleşmesi" anlamında değil, "dolaylı yolla çözümlenmiş" anlamında kullanılır. Go/Java gibi paket kapsamlı dillerde (Faz 2 dilleri) paket içi çözümleme de `SameModule` olacaktır.
 
@@ -870,6 +931,13 @@ Graf head ağacından kurulur; ancak silinen, yeniden adlandırılan veya başka
 3. Sarkan referanslar, kırılmanın kesin kanıtıdır: ilgili değişikliğe `DanglingReference` kanıtı eklenir ve her referans konumuna `failure` annotation'ı basılır (§10.5).
 4. Importları güncellenmiş çağırıcılar ise yeni düğümün (taşınan veya yeniden adlandırılan sembol) normal çağırıcılarıdır.
 
+**Uygulama ayrıntıları**
+- Base sembol tablosu, head tablosunun üstüne PR'ın değiştirdiği/sildiği dosyaların base sürümleri bindirilerek kurulur. Bağlamalar (import'lar) head dosyasından, aynı dosyadaki tanımlar dosyanın base sürümünden okunur.
+- Base'de çözülen sembol yalnızca **kaldırılmışsa** sarkan referans sayılır: head'de yoksa veya (TS/JS'de) artık export edilmiyorsa. Head'de export edilmiş haliyle duruyorsa çözümleyicinin bir sınırı demektir; sahte kırılma raporlanmaz.
+- `import { slugify } from "../utils"` satırının kendisi de sarkan referans konumudur (kenar üretmez); `slugify(...)` çağrısı hem konum hem hayalet düğüme kenardır. Bir barrel'daki eskimiş `export { x } from "./y"` de sarkan referanstır.
+- **Kategori yükseltmesi:** Base sembolüne head'den referans kalan her değişiklik, sembol base'de export ediliyorsa en az `BreakingApi`, edilmiyorsa (ör. başka dosyadan import edilen Python `_private` fonksiyonu) en az `Behavioral` olur. Böylece Faz 2'nin geçici olarak `Structural` saydığı export'lu dosyalar arası taşıma, eski yoldan import eden kaldıysa `BreakingApi`'ye çıkar; eski dosya re-export ediyorsa referans barrel üzerinden çözülür ve taşıma `Structural` kalır.
+- Değişikliğe tek bir özet `DanglingReference` kanıtı eklenir: "`slugify` is still referenced from src/pages/post.ts:1, src/pages/post.ts:4" (en fazla 5 konum, fazlası "and N more"). Kanıtın satır alanları boştur çünkü konumlar başka dosyalardadır; konumların tamamı `BlastRadius.dangling_references` içindedir. Diff'in aynı dosya için satır kanıtı zaten eklediği durumda (silinen private tanım) yalnızca diğer dosyalardaki konumlar listelenir.
+
 ### 7.5. Reverse BFS ve Güven Yayılımı
 
 - **Tohumlar:** Kategorisi `Behavioral` veya `BreakingApi` olan ve bir sembolü olan değişiklikler (silinmiş/taşınmış/yeniden adlandırılmışlar için hayalet düğüm).
@@ -877,6 +945,8 @@ Graf head ağacından kurulur; ancak silinen, yeniden adlandırılan veya başka
 - Her düğüm için **ilk ulaşılan katman** (en küçük hop) kaydedilir; aynı katmana birden fazla yoldan ulaşılıyorsa en yüksek zincir güveni, o da eşitse sözlük sırasında en küçük çağrı zinciri seçilir (deterministik).
 - Zincir güveni = zincirdeki kenarların `min()`'i.
 - Sonuçlar "Kesin etkilenenler" (`Exact`/`SameModule`) ve "Olası etkilenenler" (`Heuristic`) olarak ayrılır; test dosyaları ayrıca "Etkilenen testler" olarak listelenir.
+- BFS, değişikliğin head düğümünden ve (farklıysa) base anahtarındaki hayalet düğümden birlikte başlar; böylece yeniden adlandırılan bir sembolün hem güncellenmiş hem de sarkan çağırıcıları tek etki alanında görünür. `changed_symbol` head anahtarıdır, silinen semboller için base anahtarı.
+- Çağrı zinciri (`call_chain`) etkilenen sembolden değişen sembole doğru nitelikli adlardır. Eşit güvenli zincirler arasındaki seçim tam anahtarların (dosya yolu + ad) sözlük sırasıyla yapılır.
 
 ### 7.6. Giriş Noktaları ve Test Dosyaları
 
@@ -891,6 +961,13 @@ Graf head ağacından kurulur; ancak silinen, yeniden adlandırılan veya başka
 | `ScheduledJob` | `@<x>.task`, `@shared_task`, `cron.schedule(ifade, handler)`. |
 | `PublicPackageExport` | Paket giriş dosyalarının export'ları: `package.json` `main`/`module`/`exports` (kaynak dosyaya çözümlenmiş), Python üst düzey paketin `__init__.py`'si. **Her modülün her export'u giriş noktası değildir**; aksi halde kütüphanelerde risk skoru her PR'da 100'e doyardı. |
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
+
+**Uygulama ayrıntıları**
+- `package.json` (kökte veya alt dizinlerde): `bin` dosyalarının `<module>`'ü `Main`; `main`/`module`/`exports` (iç içe koşullu export nesneleri dahil tüm metin değerleri) dosyalarının export'ları `PublicPackageExport`. Derleme çıktısı yolları kaynağa çevrilir: önce yolun kendisi ve uzantısız hali TS sırasıyla denenir, sonra `dist/`, `lib/`, `build/`, `out/` öneki `src/` ile değiştirilir (`dist/index.js` → `src/index.ts`). Giriş dosyasının re-export'ları izlenir: `export * from` ile açılan hedef dosyanın export'ları ve `export { x } from` ile açılan semboller de `PublicPackageExport` olur.
+- Python üst düzey paketi, bir kaynak kökünün hemen altındaki `__init__.py`'dir. Onun üst düzey export'ları ve `_` ile başlamayan import bağlamalarının çözüldüğü semboller `PublicPackageExport` olur (`from .pricing import total` → `pricing.total`).
+- `[entry_points] files` glob'una uyan dosyanın `<module>`'ü ve export'ları; `decorators` (ör. `app.route`) ile süslenen tanım; `call_patterns` (ör. `app.get`) çağrısına son argüman olarak geçen handler (ad ise çözülür, satır içi fonksiyonsa çağrıyı içeren sembol) `Configured` olur.
+- Bir düğüm birden çok kurala uyarsa ilk atanan tür kalır (dil ipuçları, yapılandırılmış kurallar, `package.json`, Python paketleri sırasıyla).
+- Test kalıpları `/` sınırını aşmayan `*` ile eşleşir (`**` dizinleri aşar); `**/tests/**` kökteki `tests/` dizinini de kapsar.
 
 ### 7.7. Deterministik Risk Skoru (0–100)
 
@@ -909,6 +986,12 @@ Tüm hesap **tamsayı aritmetiğiyle** yapılır (platformlar arası kayan nokta
 5. `skor = min(100, skor)`.
 
 **Risk bantları:** 0–29 **Düşük**, 30–69 **Orta**, 70–100 **Yüksek**.
+
+**Netleştirmeler:**
+- Çağırıcı tekilleştirmesinde en küçük hop ve en yüksek güven birbirinden bağımsız seçilir (bir sembol bir tohumdan hop 2 `Exact`, diğerinden hop 1 `Heuristic` ile etkileniyorsa hop 1 `Exact` sayılır).
+- "Doğrudan değişen giriş noktası", tohum düğümünün kendisinin giriş noktası olmasıdır.
+- Test kapsamı çarpanı yalnızca **her** tohum kapsandığında uygulanır. Kapsam: tohumun etki alanında (`max_depth` içinde) bir test dosyası sembolü vardır veya PR'da değişen bir test dosyası tohumu doğrudan import eder. Tohum yoksa çarpan uygulanmaz.
+- `breakdown` sırası: `breaking_change`, `behavioral_change`, `direct_caller`, `indirect_caller`, `possible_direct_caller`, `possible_indirect_caller`, `entry_point`, `test_coverage`, `cap`; sayısı 0 olan kalemler yazılmaz.
 
 **Örnek:** 1 `BreakingApi` + 2 `Behavioral` → 25 + 16 = 41. Tekil etkilenenler: 3 kesin hop-1 (12), 1 olası hop-1 (2), 4 kesin hop≥2 (8), 1 giriş noktası (10) → ham 73. Tüm tohumlar testle kapsanmış → ⌊73 × 85 / 100⌋ = **62/100 — Orta Risk**. Rapor `breakdown` alanında her kalemi gösterir.
 
@@ -1179,7 +1262,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 
 ### Faz 3 — `blastree-graph`: Çağrı Grafiği, Blast Radius, Risk
 - **Yapılacaklar:** Modül çözümleme (§7.2), kenar çözümleme ve güven (§7.3), hayalet düğüm ve sarkan referans (§7.4), reverse BFS (§7.5), giriş noktası/test tespiti (§7.6), risk skoru (§7.7).
-- **Kabul kriteri:** Açık import ile bağlı A → B → C zincirinde `Exact`, barrel üzerinden `SameModule`, dinamik çağrıda `Heuristic` güveni doğru yayılır ve iki grup ayrı listelenir; taşınan export'un eski importları sarkan referans olarak bulunur; §7.7'deki örnek birebir 62 puan üretir.
+- **Kabul kriteri:** Açık import ile bağlı A → B → C zincirinde `Exact`, barrel üzerinden `SameModule`, dinamik çağrıda `Heuristic` güveni doğru yayılır ve iki grup ayrı listelenir; taşınan export'un eski importları sarkan referans olarak bulunur; §7.7'deki örnek birebir 62 puan üretir. Senaryolar `tests/fixtures/graph/<senaryo>/{common,base,head}/` altında tutulur (`common` iki tarafta da vardır; `base`/`head` bir tarafa dosya ekler veya üzerine yazar; kaynak olmayan dosyalar `project_files` olur); testler `crates/blastree-graph/tests/scenarios.rs` içindedir, kenar listesini, giriş noktalarını, yükseltilmiş değişiklikleri, etki alanlarını ve risk dökümünü snapshot'lar. §7.7 örneği `risk_score` birim testidir.
 
 ### Faz 4 — `blastree-git`, `blastree-report` ve `blastree-cli` Entegrasyonu
 - **Yapılacaklar:** git CLI arka ucu (merge-base, rename tespiti, içerik okuma, çalışma ağacı modu), Terminal/JSON/Markdown/SARIF raporlayıcıları, `.blastree.toml`, `analyze` ve `diff` komutları, çıkış kodları.

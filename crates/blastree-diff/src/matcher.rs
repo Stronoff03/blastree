@@ -332,14 +332,26 @@ impl Matcher<'_, '_> {
                 if a.is_empty() || b.is_empty() {
                     break;
                 }
+                // A wrapper such as `export ...` carries the identity of the
+                // definitions it wraps, so an export of one function is not
+                // recovered as an edit of an export of another.
+                let (wa, wb): (WrappedNames<'_>, WrappedNames<'_>) = if pass == 0 {
+                    Default::default()
+                } else {
+                    (
+                        a.iter().map(|&x| (x, wrapped_names(self.old, x))).collect(),
+                        b.iter().map(|&y| (y, wrapped_names(self.new, y))).collect(),
+                    )
+                };
+                let same = |x: NodeId, y: NodeId| self.same_def_identity(x, y) && wa[&x] == wb[&y];
                 let pairs = lcs(&a, &b, |x, y| match pass {
                     0 => self.old.hash(x) == self.new.hash(y),
                     1 => {
                         self.old.kind(x) == self.new.kind(y)
                             && self.old.arena.label(x) == self.new.arena.label(y)
-                            && self.same_def_identity(x, y)
+                            && same(x, y)
                     }
-                    _ => self.kinds_compatible(x, y) && self.same_def_identity(x, y),
+                    _ => self.kinds_compatible(x, y) && same(x, y),
                 });
                 for (x, y) in pairs {
                     if pass == 0 {
@@ -352,6 +364,19 @@ impl Matcher<'_, '_> {
             }
         }
     }
+}
+
+/// Node -> names of the definitions it wraps.
+type WrappedNames<'a> = HashMap<NodeId, Vec<&'a str>>;
+
+/// Names of the definitions a wrapper node wraps (empty for other nodes).
+fn wrapped_names<'a>(view: &FileView<'a>, id: NodeId) -> Vec<&'a str> {
+    let mut names: Vec<&str> = crate::aggregate::wrapped_definitions(view, id)
+        .into_iter()
+        .map(|k| view.def(k).name.as_str())
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// Nodes grouped by height, highest first.

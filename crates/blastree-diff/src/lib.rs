@@ -81,7 +81,7 @@ pub fn diff_files(pairs: &[FilePair<'_>], options: &DiffOptions) -> DiffResult {
 
     let actions = actions::derive(&sides, &map);
     let (mut changes, marks) = aggregate::aggregate(&sides, &map, &actions, options);
-    finalize(&mut changes);
+    finalize_changes(&mut changes);
     let files = lines::attribute(pairs, &marks);
     let mut total = LineStats::default();
     for f in &files {
@@ -95,7 +95,10 @@ pub fn diff_files(pairs: &[FilePair<'_>], options: &DiffOptions) -> DiffResult {
 }
 
 /// Sorts changes by (path, line, symbol) and assigns stable ids (SPEC §6.6).
-fn finalize(changes: &mut [SemanticChange]) {
+///
+/// The id depends on the category, so later stages that change a category
+/// (the call graph upgrades of SPEC §7.4) call this again.
+pub fn finalize_changes(changes: &mut [SemanticChange]) {
     let line = |c: &SemanticChange| c.new_span.or(c.old_span).map_or(0, |r| r.start);
     changes.sort_by(|a, b| {
         (

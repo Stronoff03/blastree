@@ -1,0 +1,48 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+src/alias.ts::promoPreview -> src/promo.ts::applyPromo [exact]
+src/checkout.ts::<module> -> src/checkout.ts::checkoutHandler [exact]
+src/checkout.ts::checkoutHandler -> src/promo.ts::applyPromo [exact]
+src/dashboard.ts::renderTotal -> src/engine.ts::PriceEngine.compute [heuristic]
+src/promo.ts::applyPromo -> src/tax.ts::calculateTax [exact]
+src/report.ts::taxReport -> src/tax.ts::calculateTax [same_module]
+src/ui/Cart.tsx::Cart -> src/ui/TaxBadge.tsx::TaxBadge [exact]
+src/ui/TaxBadge.tsx::TaxBadge -> src/tax.ts::calculateTax [exact]
+tests/tax.test.ts::<module> -> src/tax.ts::calculateTax [exact]
+--- entry points ---
+src/checkout.ts::checkoutHandler: HttpRoute
+src/promo.ts::applyPromo: PublicPackageExport
+src/tax.ts::calculateTax: PublicPackageExport
+--- changes ---
+behavioral updated `PriceEngine.compute` in src/engine.ts #a51a713c5324d292
+    - literal_changed (behavioral): `2` -> `3`
+behavioral updated `calculateTax` in src/tax.ts #8f71df555ad97af6
+    - literal_changed (behavioral): `0.18` -> `0.2`
+--- blast radius ---
+src/engine.ts::PriceEngine.compute #a51a713c5324d292
+  definite:
+  possible:
+    hop 1 src/dashboard.ts::renderTotal L1 [heuristic] via renderTotal <- PriceEngine.compute
+  dangling:
+src/tax.ts::calculateTax #8f71df555ad97af6
+  definite:
+    hop 1 src/promo.ts::applyPromo L3 [exact] entry=PublicPackageExport via applyPromo <- calculateTax
+    hop 1 src/report.ts::taxReport L3 [same_module] via taxReport <- calculateTax
+    hop 1 src/ui/TaxBadge.tsx::TaxBadge L3 [exact] via TaxBadge <- calculateTax
+    hop 1 tests/tax.test.ts::<module> L1 [exact] test via <module> <- calculateTax
+    hop 2 src/alias.ts::promoPreview L3 [exact] via promoPreview <- applyPromo <- calculateTax
+    hop 2 src/checkout.ts::checkoutHandler L6 [exact] entry=HttpRoute via checkoutHandler <- applyPromo <- calculateTax
+    hop 2 src/ui/Cart.tsx::Cart L3 [exact] via Cart <- TaxBadge <- calculateTax
+    hop 3 src/checkout.ts::<module> L1 [exact] via <module> <- checkoutHandler <- applyPromo <- calculateTax
+  possible:
+  dangling:
+--- risk ---
+behavioral_change x2: +16
+direct_caller x3: +12
+indirect_caller x4: +8
+possible_direct_caller x1: +2
+entry_point x3: +30
+score 68 (medium); unresolved dynamic calls 0, unresolved imports 0

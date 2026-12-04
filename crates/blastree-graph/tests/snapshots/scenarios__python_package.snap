@@ -1,0 +1,46 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+app/api.py::Checkout.price -> app/api.py::Checkout.round [exact]
+app/api.py::Checkout.price -> app/pricing.py::total [exact]
+app/api.py::get_total -> app/api.py::Checkout [exact]
+app/api.py::get_total -> app/api.py::Checkout.price [heuristic]
+app/pricing.py::total -> app/pricing.py::rate [exact]
+app/report.py::legacy_report -> app/pricing.py::_legacy_rate (ghost) [exact]
+main.py::<module> -> app/api.py::get_total [exact]
+tests/test_pricing.py::test_total -> app/pricing.py::total [same_module]
+--- entry points ---
+app/api.py::get_total: HttpRoute
+app/pricing.py::total: PublicPackageExport
+main.py::<module>: Main
+--- changes ---
+behavioral deleted `_legacy_rate` in app/pricing.py #deb6a113353fb1da
+    - dangling_reference (behavioral): `_legacy_rate` is still referenced from app/report.py:1, app/report.py:5
+behavioral updated `rate` in app/pricing.py #2eaf725b5b03a6c8
+    - literal_changed (behavioral): `0.18` -> `0.2`
+--- blast radius ---
+app/pricing.py::_legacy_rate #deb6a113353fb1da
+  definite:
+    hop 1 app/report.py::legacy_report L4 [exact] via legacy_report <- _legacy_rate
+  possible:
+  dangling:
+    app/report.py:1:1
+    app/report.py:5:21
+app/pricing.py::rate #2eaf725b5b03a6c8
+  definite:
+    hop 1 app/pricing.py::total L5 [exact] entry=PublicPackageExport via total <- rate
+    hop 2 app/api.py::Checkout.price L9 [exact] via Checkout.price <- total <- rate
+    hop 2 tests/test_pricing.py::test_total L4 [same_module] test via test_total <- total <- rate
+  possible:
+    hop 3 app/api.py::get_total L16 [heuristic] entry=HttpRoute via get_total <- Checkout.price <- total <- rate
+    hop 4 main.py::<module> L1 [heuristic] entry=Main via <module> <- get_total <- Checkout.price <- total <- rate
+  dangling:
+--- risk ---
+behavioral_change x2: +16
+direct_caller x2: +8
+indirect_caller x1: +2
+possible_indirect_caller x2: +2
+entry_point x3: +30
+score 58 (medium); unresolved dynamic calls 0, unresolved imports 0
