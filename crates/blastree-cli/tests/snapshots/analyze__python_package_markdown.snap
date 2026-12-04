@@ -5,7 +5,7 @@ expression: markdown
 <!-- blastree:report -->
 ## Blastree: 58/100 — Medium risk
 
-`main (4edf37a91518)` → `HEAD (fa84422d5c60)` · 1 file files changed, 1 analyzed on the AST · +1 −5 lines
+`main (4edf37a91518)` → `HEAD (fa84422d5c60)` · 1 file changed, 1 analyzed on the AST · +1 −5 lines
 
 - **Noise:** 4 of 6 changed lines (66%) are cosmetic or structural.
 - **Changes:** 0 breaking, 2 behavioral, 0 structural, 0 cosmetic.

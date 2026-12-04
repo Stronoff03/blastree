@@ -71,7 +71,7 @@ fn render(report: &AnalysisReport, options: &ReportOptions, drop: Drop) -> Strin
     );
     let _ = writeln!(
         out,
-        "`{}` → `{}` · {} files changed, {} analyzed on the AST · +{} −{} lines\n",
+        "`{}` → `{}` · {} changed, {} analyzed on the AST · +{} −{} lines\n",
         revision(&report.base),
         revision(&report.head),
         plural(report.stats.files_changed, "file"),
@@ -483,5 +483,9 @@ mod tests {
             "{out}"
         );
         assert!(out.contains("`main (000000000000)` → `working tree`"));
+        assert!(
+            out.contains("· 0 files changed, 0 analyzed on the AST ·"),
+            "{out}"
+        );
     }
 }
