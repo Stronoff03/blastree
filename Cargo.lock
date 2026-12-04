@@ -152,16 +152,15 @@ version = "0.1.0"
 dependencies = [
  "blastree-ast",
  "blastree-diff",
+ "blastree-engine",
  "blastree-git",
  "blastree-graph",
  "blastree-report",
  "clap",
  "insta",
  "jsonschema",
- "rayon",
  "serde",
  "serde_json",
- "similar",
  "toml",
  "ureq",
 ]
@@ -174,6 +173,18 @@ dependencies = [
  "blastree-ast",
  "insta",
  "serde",
+ "similar",
+]
+
+[[package]]
+name = "blastree-engine"
+version = "0.1.0"
+dependencies = [
+ "blastree-ast",
+ "blastree-diff",
+ "blastree-graph",
+ "blastree-report",
+ "rayon",
  "similar",
 ]
 
@@ -206,6 +217,18 @@ dependencies = [
  "blastree-graph",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "blastree-wasm"
+version = "0.1.0"
+dependencies = [
+ "blastree-ast",
+ "blastree-engine",
+ "blastree-report",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]

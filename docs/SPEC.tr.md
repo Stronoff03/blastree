@@ -32,7 +32,7 @@ Deterministik şu anlama gelir: aynı girdi (aynı repo içeriği, aynı revizyo
 
 1. **Yerel CLI aracı (`blastree`):** İki dosya, iki commit veya mevcut çalışma ağacı arasında semantik diff ve etki alanı raporu üretir. Formatlar: Terminal, JSON, Markdown, SARIF 2.1.0.
 2. **GitHub Action:** Her PR açıldığında veya güncellendiğinde çalışır; PR'a idempotent (tekrar çalıştığında mevcut yorumu güncelleyen) bir özet yorum basar, **Files Changed** ekranında ilgili satırlara **Check Run Annotation** ekler ve opsiyonel olarak CI kapısı (gate) gibi davranıp merge'ü engelleyebilir.
-3. **WebAssembly köprüsü (ileri faz, opsiyonel):** Aynı Rust çekirdeğinin tarayıcıya derlenip sunucusuz bir tarayıcı eklentisinde çalıştırılması.
+3. **WebAssembly köprüsü ve tarayıcı eklentisi (Faz 6, opsiyonel):** Aynı Rust çekirdeğinin WebAssembly'ye derlenip kişisel kullanımlık bir Chrome eklentisinin yan panelinde çalıştırılması; yalnızca semantik diff, sunucu yok (§10.8).
 
 ### 1.4. Kapsam Dışı (Non-goals)
 
@@ -110,8 +110,11 @@ blastree/
 │   ├── blastree-graph/         # Modül çözümleme, çağrı grafiği, blast radius, risk skoru
 │   ├── blastree-git/           # git CLI arka ucu, dosya okuma, dosya politikası uygulaması
 │   ├── blastree-report/        # Terminal, JSON, Markdown, SARIF, annotation payload'ları
+│   ├── blastree-engine/        # Orkestrasyon: bellek içi dosyalar → AnalysisReport (G/Ç yok)
 │   ├── blastree-cli/           # `blastree` binary'si; entegrasyon testleri: tests/
 │   └── blastree-wasm/          # (Faz 6) wasm-bindgen dışa aktarım katmanı
+├── extension/                  # (Faz 6) Manifest V3 tarayıcı eklentisi; testleri: extension/test/
+├── scripts/                    # install.sh (Action), build-extension.mjs (WASM derlemesi)
 └── tests/
     └── fixtures/               # Test verisi (kod değil): senaryo repoları ve dosya çiftleri
 ```
@@ -127,10 +130,11 @@ blastree/
 | `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `globset`, `serde`, `serde_json`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
 | `blastree-git` | git CLI çağrıları, merge-base, rename tespiti, içerik okuma, çalışma ağacı modu | `globset` (+ `std::process`) | Hayır |
 | `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-ast`, `blastree-diff`, `blastree-graph`, `serde`, `serde_json` | Evet |
-| `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon (parse → diff → graf → rapor), GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `serde`, `serde_json`, `similar` (satır sayımı), `rayon` (paralel parse), `ureq` (rustls + ring, webpki kökleri) | Hayır |
-| `blastree-wasm` | Tarayıcı eklentisi için JS/TS bağlayıcı arayüzü | `blastree-ast`, `blastree-diff`, `wasm-bindgen` | Evet* |
+| `blastree-engine` | Orkestrasyon: dosya politikası, parse, diff, graf, istatistik → `AnalysisReport`; dosya sistemine dokunmaz | `blastree-ast`, `blastree-diff`, `blastree-graph`, `blastree-report`, `similar` (satır sayımı), `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
+| `blastree-cli` | `clap` arayüzü, konfigürasyon, git anlık görüntüsünden motor girdisi, GitHub API, exit code yönetimi | Tüm crate'ler (`blastree-engine` `parallel` ile), `clap`, `toml`, `serde`, `serde_json`, `ureq` (rustls + ring, webpki kökleri) | Hayır |
+| `blastree-wasm` | Tarayıcı eklentisi için JSON giriş/çıkışlı bağlayıcı arayüz (`analyze`, `analyzable`, `version`) | `blastree-engine` (paralelsiz), `blastree-report`, `serde`, `serde_json`, `wasm-bindgen` | Evet* |
 
-\* Tree-sitter çekirdeği ve gramerleri C kodudur. `wasm32-unknown-unknown` hedefine derlenmeleri clang + wasm hedefi gerektirir; bu Faz 6'dan önce bir **teknik keşif (spike)** ile doğrulanmalıdır. Spike başarısız olursa alternatif: `wasm32-wasip1` hedefi veya parse için `web-tree-sitter` (JS) kullanıp IR'ı köprüden geçirmek.
+\* Tree-sitter çekirdeği ve gramerleri C kodudur. `wasm32-unknown-unknown` hedefine derlenmeleri clang + wasm hedefi gerektirir. Faz 6 spike'ı bunu doğruladı. Tree-sitter çekirdeği bu hedefte kendi küçük libc alt kümesini derler; gramer crate'lerinin `build.rs` dosyaları ise `<stdlib.h>` başlığını bulamaz. `scripts/build-extension.mjs` bu yüzden `tree-sitter-language` crate'inin `wasm/include` başlıklarını `CFLAGS_wasm32_unknown_unknown` ile ekler. Ortaya çıkan modülde çözülmemiş C sembolü kalmaz; yalnızca wasm-bindgen içe aktarımları bulunur.
 
 **Teknoloji kararları (taslaktan farklı):**
 
@@ -141,8 +145,8 @@ blastree/
 ### 4.3. Mimari Kurallar (zorunlu)
 
 1. `blastree-ast`, `blastree-diff`, `blastree-graph` ve `blastree-report` **asla** dosya sistemine (`std::fs`), ağa veya ortam değişkenlerine erişmez; tüm girdileri bellek içi (`&str` / `&[u8]` / yapılandırma struct'ları) alır. Dosya taraması ve `.gitignore` işleme `blastree-git`'in işidir.
-2. `blastree-graph` içindeki `rayon` paralelliği `#[cfg(feature = "parallel")]` arkasındadır (varsayılan açık, WASM'da kapalı).
-3. Bağımlılık yönü döngüsüzdür: `ast ← diff ← graph ← report ← cli` ve `git ← cli`.
+2. `blastree-graph` ve `blastree-engine` içindeki `rayon` paralelliği `parallel` özelliği arkasındadır. Workspace bağımlılıkları bu crate'leri varsayılan özellikler olmadan listeler; CLI `parallel`'i açar, WASM derlemesi kapalı tutar.
+3. Bağımlılık yönü döngüsüzdür: `ast ← diff ← graph ← report ← engine ← cli, wasm` ve `git ← cli`.
 4. Her crate kendi seçenek struct'ını tanımlar (`DiffOptions`, `GraphOptions`, `ReportOptions`); `.blastree.toml` yalnızca `blastree-cli`'de okunur ve bu struct'lara eşlenir.
 5. §11.1'deki determinizm kuralları tüm crate'ler için bağlayıcıdır.
 
@@ -1225,6 +1229,61 @@ Fork'tan gelen PR'larda `GITHUB_TOKEN` salt okunurdur; yorum ve check run istekl
 - Zaman damgası içeren alanlar (`invocations` vb.) yazılmaz (determinizm).
 - Testlerde resmi SARIF 2.1.0 JSON şemasına karşı doğrulanır: `tests/fixtures/sarif/sarif-schema-2.1.0.json` (OASIS `sarif-spec` deposu, errata01), `jsonschema` crate'i ile ağ erişimi olmadan.
 
+### 10.8. Tarayıcı Eklentisi ve Kurallara Uyum (Faz 6)
+
+Eklenti **kişisel kullanım** içindir: Chrome Web Store'da yayımlanmaz, `chrome://extensions` → Geliştirici modu → "Paketlenmemiş öğe yükle" ile kurulur. Aşağıdaki kurallar, 4 Aralık 2026'da okunan güncel metinlere dayanır ve zorunludur. Metinler değişebileceği için eklentide bir değişiklik yapılmadan önce yeniden okunur.
+
+**Okunan kaynaklar**
+
+- Google Hizmet Şartları (`policies.google.com/terms`) ve Chrome Ek Şartları (`google.com/chrome/terms`). Paketlenmemiş eklenti kurmayı, geliştirici modunu ya da bir sayfanın görünümünü kişisel olarak değiştirmeyi yasaklayan bir madde yoktur. Yasak olanlar şunlardır: Google'ın kendi yazılımını değiştirmek, koruma önlemlerini aşmak, kötü amaçlı yazılım.
+- Chrome eklenti belgeleri: "Load unpacked" eğitimi, uzaktan barındırılan kod (remote-hosted code), `content_security_policy` ve content script sayfaları.
+- Chrome Web Store Geliştirici Programı Politikaları. Yayımlamasak da iyi uygulama ölçütü olarak uygulanır: tek amaç, en dar izinler, yalnızca gerekli veri, yanıltıcı davranış yok, okunabilir (gizlenmemiş) kod.
+- GitHub Hizmet Şartları. §C, Kabul Edilebilir Kullanım Politikalarına uymayı zorunlu kılar. §G.1, GitHub'ın HTML/CSS/JavaScript'ini ve görsel tasarımını kopyalamayı ya da yeniden kullanmayı yasaklar. §H (API Şartları): aşırı sık istek erişimin askıya alınmasına yol açabilir; token paylaşarak hız sınırı aşılamaz.
+- GitHub Kabul Edilebilir Kullanım Politikaları. §4: aşırı otomatik toplu etkinlik ve sunuculara aşırı yük yasaktır. §7: kazıma (scraping) bot veya tarayıcıyla bilgi çıkarmaktır, API ile toplama kazıma sayılmaz. §9: aşırı hizmet kullanımı.
+- GitHub REST API belgeleri: hız sınırları, iyi uygulamalar, içerik ve PR dosyaları uç noktaları, kişisel erişim token'ları.
+
+**Mimari kararlar (kurallardan türetilmiştir)**
+
+1. **GitHub sayfası değiştirilmez; Chrome yan paneli (`chrome.sidePanel`) kullanılır.** Şartnamenin ilk hâlindeki "PR sayfasına sekme ekleme" fikrinden vazgeçildi.
+   - Content script yoktur, GitHub'ın DOM'una dokunulmaz.
+   - GitHub'ın HTML/CSS/JS'i ya da görsel tasarımı kopyalanmaz (§G.1). Panelin stili eklentinin kendi CSS'idir.
+   - WASM dosyası `web_accessible_resources` ile github.com'daki betiklere açılmaz.
+   - GitHub'ın arayüzü değiştikçe bozulma riski de ortadan kalkar.
+2. **Veri yalnızca REST API'den alınır.** github.com HTML'i asla veri için okunmaz (AUP §7, kazıma). Sekmenin adresinden yalnızca `owner/repo/pull/N` ayrıştırılır.
+3. **Uzaktan kod yoktur.** Bütün JavaScript ve `.wasm` dosyaları eklenti paketinin içindedir. Çalışma anında hiçbir adresten kod indirilmez ya da çalıştırılmaz. `eval` ve `new Function` kullanılmaz.
+4. **CSP:** `extension_pages` için `script-src 'self' 'wasm-unsafe-eval'; object-src 'self';` açıkça yazılır. Bu, Chrome'un izin verdiği en dar politikadır; `unsafe-eval` yoktur. WASM yalnızca yan panel sayfasında çalışır.
+5. **İzinler en dardır.**
+   - `permissions`: yalnızca `sidePanel` ve `storage`.
+   - `host_permissions`: yalnızca `https://github.com/*` (etkin sekmenin adresini okumak için) ve `https://api.github.com/*`.
+   - `tabs`, `<all_urls>`, `webRequest`, `scripting`, `cookies` istenmez.
+6. **Tek ağ hedefi `api.github.com`'dur.** Analitik, telemetri, hata raporlama ya da başka bir sunucu yoktur. Kaynak kod, analiz sonucu ve token hiçbir yere gönderilmez. Tarayıcının çerezleri kullanılmaz (`credentials: "omit"`).
+7. **Analizi kullanıcı başlatır.** Panelde "Analyze" düğmesine basılınca bir kez çalışır.
+   - Sayfa açılınca otomatik istek, zamanlayıcı, yoklama (polling) ya da arka plan taraması yoktur (AUP §4, §9).
+   - Aynı PR için tekrar basıldığında yalnızca PR'ın kendisi okunur (1 istek). Head SHA değişmediyse dosyalar yeniden çekilmez, önceki rapor gösterilir.
+8. **İstekler sıralı ve bütçelidir.**
+   - İstekler tek tek atılır, eşzamanlı istek yoktur (GitHub'ın iyi uygulamalar sayfası).
+   - Analizden önce `GET /rate_limit` (birincil sınırdan düşmez) ile kalan kota okunur. Gereken istek sayısı ve bir pay kotayı aşıyorsa başlanmaz, kullanıcıya sıfırlanma zamanı gösterilir.
+   - İstek sayısı en fazla `2 + ⌈dosya/100⌉ + 2 × (AST dosyası)` olur: PR, merge-base, sayfalı dosya listesi, her dosyanın iki hâli.
+   - AST'ye uygun olmayan dosyalar (§6.1 politikası) indirilmez.
+   - Analiz edilecek dosya sayısı varsayılan olarak en fazla 50'dir; ayarlarda 200'e kadar artırılabilir. Fazlası rapora "analiz edilmedi" olarak yazılır.
+9. **Hız sınırına saygı:**
+   - 403/429 yanıtında `x-ratelimit-remaining: 0` ise `x-ratelimit-reset`'e kadar istek atılmaz.
+   - `retry-after` varsa o süre beklenir.
+   - Otomatik yeniden deneme yapılmaz; analiz durur ve kullanıcıya ne zaman tekrar deneyebileceği gösterilir.
+   - 404 yanıtı (özel repo, yetkisiz token) "erişim yok" olarak raporlanır, tekrar denenmez.
+10. **Önbellek:** Dosya içerikleri `(owner, repo, sha, yol)` anahtarıyla bellek içinde tutulur. Bir SHA'daki içerik değişmediği için önbellek hiçbir zaman bayatlamaz. Panel kapanınca önbellek silinir.
+11. **Token isteğe bağlıdır.**
+    - Token olmadan yalnızca herkese açık repolar ve saatte 60 istek kullanılabilir.
+    - Özel repolar için kullanıcı kendi **fine-grained**, salt okunur ve süresi dolan token'ını girer: yalnızca seçili repolar, "Contents: Read" ve "Pull requests: Read".
+    - Token `chrome.storage.local`'da tutulur (senkronize edilmez) ve yalnızca `api.github.com`'a `Authorization: Bearer` başlığında gönderilir.
+    - Token asla loglanmaz ve ekranda gösterilmez.
+    - Ayarlar sayfası `chrome.storage.local`'ın şifrelenmediğini açıkça söyler; token silme düğmesi vardır.
+    - Token başkasıyla paylaşılmaz (ToS §H).
+12. **Güvenli görüntüleme:** API'den ya da analizden gelen hiçbir metin `innerHTML` ile sayfaya basılmaz; yalnızca `textContent` ve DOM API'leri kullanılır.
+13. **Okunabilir kod:** Eklentinin JS kodu küçültülmez ve gizlenmez. `wasm-bindgen`'in ürettiği bağlayıcı dosya olduğu gibi pakete girer.
+14. **Kapsam:** Etki alanı (blast radius) ve risk skoru eklentide yoktur, çünkü tüm repoyu çekmek gerekirdi ve bu §4 ile §9'daki aşırı kullanım sınırlarına takılır. Eklenti yalnızca semantik diff'i gösterir: kategori, aksiyon, kanıt satırları, taşımalar, gürültü oranı. Etki alanı için Action kullanılır.
+15. **Yayımlama:** Eklenti yayımlanırsa veya başkalarına dağıtılırsa bu bölüm yeniden değerlendirilir. Bu durumda gizlilik beyanı gerekir; kişisel token yerine GitHub App/OAuth kullanılması önerilir.
+
 ---
 
 ## 11. Determinizm, Performans ve Güvenlik
@@ -1307,7 +1366,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 ### Faz 4 — `blastree-git`, `blastree-report` ve `blastree-cli` Entegrasyonu
 - **Yapılacaklar:** git CLI arka ucu (merge-base, rename tespiti, içerik okuma, çalışma ağacı modu), Terminal/JSON/Markdown/SARIF raporlayıcıları, `.blastree.toml`, `analyze` ve `diff` komutları, çıkış kodları.
 - **Kabul kriteri:** `blastree analyze --base main --head HEAD --format sarif` resmi şemaya uygun SARIF 2.1.0 üretir; `--format markdown` gerçek bir Git reposunda okunabilir özet basar; determinizm testi (§12.4) geçer.
-- **Notlar:** Orkestrasyon (`pipeline.rs`: dosya politikası, paralel parse, diff, graf, istatistik) `blastree-cli` içindedir; `blastree-report` yalnızca model ve saf render içerir. `blastree-git` git'i sabit bayraklarla çağırır (`-c core.quotepath=off -c core.autocrlf=false`, `--no-ext-diff --no-textconv --no-color`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`); dosya içeriklerini `cat-file --batch` ile okur, `.gitattributes` için `check-attr --stdin` kullanır, kopya tespitindeki `C` kayıtlarını eklenmiş dosya sayar ve sembolik linkleri atlar. Uçtan uca testler graf senaryolarını (§13 Faz 3) gerçek repolarda çalıştırır ve terminal/JSON/Markdown/SARIF çıktılarını snapshot'lar; kapılar, geçersiz konfigürasyon, `analysis.exclude`, çalışma ağacı modu (izlenmeyen dosyalar dahil) ve `diff` komutu ayrıca test edilir. GitHub bağlantıları (`link_base`) ve annotation payload'ları Faz 5'tedir.
+- **Notlar:** Orkestrasyon (dosya politikası, paralel parse, diff, graf, istatistik) Faz 6'da `blastree-cli/src/pipeline.rs`'ten `blastree-engine` crate'ine taşındı; CLI yalnızca git anlık görüntüsünü motor girdisine çevirir; `blastree-report` yalnızca model ve saf render içerir. `blastree-git` git'i sabit bayraklarla çağırır (`-c core.quotepath=off -c core.autocrlf=false`, `--no-ext-diff --no-textconv --no-color`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`); dosya içeriklerini `cat-file --batch` ile okur, `.gitattributes` için `check-attr --stdin` kullanır, kopya tespitindeki `C` kayıtlarını eklenmiş dosya sayar ve sembolik linkleri atlar. Uçtan uca testler graf senaryolarını (§13 Faz 3) gerçek repolarda çalıştırır ve terminal/JSON/Markdown/SARIF çıktılarını snapshot'lar; kapılar, geçersiz konfigürasyon, `analysis.exclude`, çalışma ağacı modu (izlenmeyen dosyalar dahil) ve `diff` komutu ayrıca test edilir. GitHub bağlantıları (`link_base`) ve annotation payload'ları Faz 5'tedir.
 
 ### Faz 5 — GitHub Action, Check Run Annotation'ları ve Canlı Test
 - **Yapılacaklar:** `blastree github` modu (idempotent yorum, check run + 50'lik annotation grupları, fork fallback'i), release workflow'u (çok platformlu binary'ler + SHA-256), composite `action.yml`.
@@ -1315,8 +1374,20 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - **Notlar:** GitHub API istemcisi `ureq` ile senkron çalışır (`blastree-cli/src/github/`). Uçtan uca testler (`crates/blastree-cli/tests/github.rs`) gerçek git repolarında `blastree github`'ı localhost'taki sahte bir GitHub API'sine karşı çalıştırır: yorum oluşturma ve kendi yorumunu güncelleme (alıntı ve başka kullanıcının yorumu atlanır), check run gövdesi ve `conclusion`, 60 annotation'ın 50 + 10 olarak bölünmesi, fork ve 403 fallback'leri, token yokken davranış, `$GITHUB_OUTPUT` ve step summary. `scripts/install.sh`, `file://` adresli yerel bir sahte release ile (`BLASTREE_RELEASE_URL`) denenir. Canlı kabul testi, repo GitHub'a push'lanıp bir PR açılınca `.github/workflows/blastree.yml` ile yapılır; release workflow'u ilk `v*` etiketinde doğrulanır.
 
 ### Faz 6 (Opsiyonel) — WASM ve Tarayıcı Eklentisi
-- **Yapılacaklar:** Önce tree-sitter'ın `wasm32` hedefine derlenmesi için teknik keşif (spike); ardından `blastree-wasm` ve GitHub PR sayfasına "Semantik Görünüm" sekmesi ekleyen Manifest V3 eklentisi.
-- **Kabul kriteri:** Eklenti hiçbir dış sunucuya istek atmadan yerel WASM motoruyla PR farklarını sınıflandırıp gösterir.
+- **Yapılacaklar:** Önce tree-sitter'ın `wasm32` hedefine derlenmesi için teknik keşif (spike); ardından `blastree-wasm` ve PR'ın semantik diff'ini Chrome yan panelinde gösteren Manifest V3 eklentisi (§10.8).
+- **Kabul kriteri:** Eklenti `api.github.com` dışında hiçbir sunucuya istek atmadan, GitHub sayfasını değiştirmeden ve yerel WASM motoruyla PR farklarını sınıflandırıp gösterir; §10.8'deki kurallar (izinler, CSP, sıralı ve bütçeli istekler, hız sınırı davranışı) testlerle veya manifest incelemesiyle doğrulanır.
+- **Notlar:**
+  - **Derleme:** `node scripts/build-extension.mjs` önce `blastree-wasm`'ı `wasm32-unknown-unknown` için derler, sonra `wasm-bindgen --target web` ile `extension/wasm/` klasörüne yazar. Bu klasör üretilir, commit'lenmez. Gerekenler: clang (Windows'ta LLVM paketi; script onu `C:/Program Files/LLVM/bin` altında bulur) ve `Cargo.lock`'taki sürümle aynı `wasm-bindgen-cli`. `strip = true` wasm-bindgen'in okuduğu `target_features` bölümünü de sileceği için script release profilini `strip = "debuginfo"` ile ezer.
+  - **WASM arayüzü:** `analyze(json)` bir `AnalyzeRequest` alır: iki revizyon ve her değişen dosya için yollar, içerikler ya da `omitted: "not_analyzable" | "limit"` ile API'nin satır sayıları. Dönen değer, `blastree analyze --format json` ile aynı şemadaki rapordur; çağrı grafiği olmadığı için `blast_radius` ve `dangling` boştur. Çekilmeyen dosyalar raporda yine listelenir: desteklenmeyenler `unsupported_language`, sınırı aşanlar `excluded` olarak.
+  - **Eklenti dosyaları:** `github.js` API istemcisidir: sıralı istek kuyruğu, `credentials: "omit"`, hız sınırı hataları. `pull.js` PR'ı, merge-base'i (`compare` uç noktası), sayfalı dosya listesini ve içerikleri yükler; bütçeyi denetler ve SHA ile önbellekler. `render.js` raporu yalnızca DOM API'leri ve `textContent` ile çizer. Diğerleri: `sidepanel.*`, `options.*`, `background.js` (yalnızca `setPanelBehavior`).
+  - **Testler:** `extension/test/`, bağımlılık olmadan `node --test` ile çalışır.
+    - API istemcisi: sıralılık, çerezsiz istek, token başlığı, hız sınırında yeniden denememe, 404.
+    - Yükleyici: merge-base ve head içerikleri, dosya sınırı, bütçe reddi, önbellek.
+    - Çizim yardımcıları.
+    - Uyumluluk: manifest izinleri ve CSP; `innerHTML`, `eval`, dinamik `import`, zamanlayıcı yasağı; yalnızca `github.com` ve `api.github.com` adresleri; `fetch` yalnızca `github.js`'te.
+    - Uçtan uca: sahte API'den yüklenen PR, gerçek WASM modülüyle analiz edilir.
+    - `test/panel-harness.html`, yan paneli sahte API ve sahte `chrome` nesnesiyle sıradan bir sayfada çalıştıran bir geliştirme aracıdır.
+  - **CI:** CI'daki `extension` işi WASM'ı Ubuntu'da derler ve testleri çalıştırır.
 
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrilir (`SPEC.tr.md` Türkçe kopya olarak kalır); README ve diğer dokümanlar çevrilir.

@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Blastree side panel harness</title>
+  <link rel="stylesheet" href="../sidepanel.css">
+</head>
+<body>
+<!--
+  Development harness: runs the real side panel in an ordinary page, against
+  the fake API of the tests and a stubbed `chrome` object. Serve the
+  extension directory over http and open test/panel-harness.html. Not part of
+  the extension.
+-->
+<script type="module">
+  import { fakeGitHub } from "./fake-github.js";
+  import { routes } from "./pull-fixture.js";
+
+  const pageFetch = globalThis.fetch.bind(globalThis);
+  const panel = new DOMParser().parseFromString(await (await pageFetch("../sidepanel.html")).text(), "text/html");
+  document.body.append(...panel.body.children);
+
+  const github = fakeGitHub(routes(), { remaining: 60, limit: 60 });
+  // The panel's own files still load from this server; API calls go to the fake.
+  globalThis.fetch = (url, init) =>
+    String(url).startsWith("https://api.github.com/") ? github.fetch(url, init) : pageFetch(url, init);
+  const listeners = { addListener() {} };
+  globalThis.chrome = {
+    tabs: {
+      query: async () => [{ url: "https://github.com/o/r/pull/7/files" }],
+      onActivated: listeners,
+      onUpdated: listeners,
+    },
+    windows: { onFocusChanged: listeners },
+    storage: { local: { get: async () => ({}) } },
+  };
+  globalThis.harness = github;
+  await import("../sidepanel.js");
+</script>
+</body>
+</html>

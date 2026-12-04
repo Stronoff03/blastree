@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Blastree settings</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script type="module" src="options.js"></script>
+</head>
+<body class="options">
+  <h1>Blastree settings</h1>
+
+  <h2>GitHub token (optional)</h2>
+  <p>Without a token, Blastree reads public repositories only, within GitHub's limit of 60
+    requests per hour. For private repositories or more requests, create a
+    <strong>fine-grained personal access token</strong> on GitHub (Settings → Developer
+    settings → Personal access tokens → Fine-grained tokens):</p>
+  <ul>
+    <li>Repository access: only the repositories you want to analyze.</li>
+    <li>Permissions: <em>Contents: Read-only</em> and <em>Pull requests: Read-only</em>; nothing else.</li>
+    <li>An expiration date.</li>
+  </ul>
+  <p>The token is kept in this browser's extension storage (<code>chrome.storage.local</code>,
+    not synced and not encrypted) and sent only to <code>api.github.com</code>. Do not share it.</p>
+  <p id="token-state" class="muted"></p>
+  <label for="token">Token</label>
+  <input id="token" type="password" autocomplete="off" spellcheck="false" placeholder="github_pat_…">
+  <div class="row">
+    <button id="save-token" type="button">Save token</button>
+    <button id="remove-token" type="button">Remove token</button>
+  </div>
+
+  <h2>File limit</h2>
+  <p>Analyzable files fetched per analysis (each costs two requests). Others are listed as not analyzed.</p>
+  <label for="max-files">Files (1–200)</label>
+  <input id="max-files" type="number" min="1" max="200" step="1">
+  <div class="row">
+    <button id="save-limit" type="button">Save limit</button>
+  </div>
+  <p id="saved" role="status" class="muted"></p>
+</body>
+</html>

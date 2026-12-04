@@ -1,0 +1,22 @@
+[package]
+name = "blastree-engine"
+description = "Blastree's analysis pipeline: file contents in memory to an AnalysisReport, without I/O."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+default = ["parallel"]
+# Parses files in parallel with rayon. Disabled for WebAssembly builds (SPEC §4.3).
+parallel = ["dep:rayon", "blastree-graph/parallel"]
+
+[dependencies]
+blastree-ast.workspace = true
+blastree-diff.workspace = true
+blastree-graph.workspace = true
+blastree-report.workspace = true
+rayon = { workspace = true, optional = true }
+similar.workspace = true
+
+[lints]
+workspace = true

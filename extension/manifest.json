@@ -1,0 +1,16 @@
+{
+  "manifest_version": 3,
+  "name": "Blastree",
+  "version": "0.1.0",
+  "description": "Semantic diff of GitHub pull requests, computed locally in WebAssembly. Personal use; not published.",
+  "minimum_chrome_version": "116",
+  "permissions": ["sidePanel", "storage"],
+  "host_permissions": ["https://github.com/*", "https://api.github.com/*"],
+  "background": { "service_worker": "background.js", "type": "module" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "options_page": "options.html",
+  "action": { "default_title": "Blastree: semantic diff of this pull request" },
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  }
+}

@@ -1,0 +1,160 @@
+/* Blastree's own styles; nothing taken from GitHub's CSS (SPEC §10.8). */
+
+:root {
+  color-scheme: light dark;
+  --text: #1f2328;
+  --muted: #6b7280;
+  --bg: #ffffff;
+  --line: #d4d4d8;
+  --breaking: #c0262d;
+  --behavioral: #b45309;
+  --structural: #2563eb;
+  --cosmetic: #71717a;
+  font: 13px/1.45 system-ui, sans-serif;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e4e4e7;
+    --muted: #a1a1aa;
+    --bg: #18181b;
+    --line: #3f3f46;
+    --breaking: #f87171;
+    --behavioral: #fbbf24;
+    --structural: #60a5fa;
+    --cosmetic: #a1a1aa;
+  }
+}
+
+body {
+  margin: 0;
+  padding: 12px;
+  color: var(--text);
+  background: var(--bg);
+}
+
+header {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+h1 {
+  margin: 0 0 4px;
+  font-size: 16px;
+}
+
+h2 {
+  margin: 20px 0 6px;
+  font-size: 14px;
+}
+
+.muted {
+  color: var(--muted);
+  font-weight: normal;
+  font-size: 12px;
+}
+
+a {
+  color: var(--structural);
+}
+
+button {
+  padding: 5px 14px;
+  font: inherit;
+  cursor: pointer;
+}
+
+button:disabled {
+  cursor: default;
+}
+
+#status:empty {
+  display: none;
+}
+
+.stats {
+  margin: 4px 0;
+}
+
+.group {
+  margin: 10px 0;
+  border-left: 3px solid var(--line);
+  padding-left: 8px;
+}
+
+.group > summary {
+  cursor: pointer;
+  font-weight: 600;
+}
+
+.breaking_api {
+  border-color: var(--breaking);
+}
+
+.behavioral {
+  border-color: var(--behavioral);
+}
+
+.structural {
+  border-color: var(--structural);
+}
+
+.cosmetic {
+  border-color: var(--cosmetic);
+}
+
+ul {
+  margin: 4px 0;
+  padding-left: 16px;
+}
+
+.changes {
+  list-style: none;
+  padding-left: 0;
+}
+
+.change {
+  margin: 8px 0;
+}
+
+.location,
+.moved {
+  display: block;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.evidence {
+  font-family: ui-monospace, monospace;
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.files li {
+  overflow-wrap: anywhere;
+}
+
+footer {
+  margin-top: 24px;
+  border-top: 1px solid var(--line);
+}
+
+.options {
+  max-width: 640px;
+}
+
+.options input {
+  display: block;
+  width: 100%;
+  max-width: 420px;
+  margin: 4px 0 8px;
+  padding: 4px;
+  font: inherit;
+  box-sizing: border-box;
+}
+
+.row {
+  display: flex;
+  gap: 8px;
+}

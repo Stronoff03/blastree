@@ -1,0 +1,9 @@
+{
+  "name": "blastree-extension",
+  "private": true,
+  "type": "module",
+  "description": "Tests of the Blastree browser extension; no dependencies.",
+  "scripts": {
+    "test": "node --test \"test/*.test.js\""
+  }
+}

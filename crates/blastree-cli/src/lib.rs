@@ -18,8 +18,9 @@ use blastree_report::{
 };
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+pub use blastree_engine::{Settings, analyze_files};
 pub use config::Config;
-pub use pipeline::{Settings, analyze_files, analyze_snapshot};
+pub use pipeline::analyze_snapshot;
 
 /// Process exit status, as defined in `docs/SPEC.tr.md` §9.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -211,7 +212,7 @@ fn analyze_repo(
     )?;
     let settings = settings(&config, args.max_blast_depth);
     let policy = settings.policy.clone();
-    let wanted = move |path: &str| pipeline::wanted(path, &policy);
+    let wanted = move |path: &str| blastree_engine::wanted(path, &policy);
     let snapshot = ingest(
         &git,
         &IngestRequest {

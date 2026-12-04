@@ -37,3 +37,28 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  extension:
+    name: Browser extension
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      # wasm-bindgen-cli must match the wasm-bindgen crate in Cargo.lock.
+      - name: Install wasm-bindgen-cli
+        run: |
+          version="$(cargo metadata --format-version 1 --locked | jq -r '.packages[] | select(.name == "wasm-bindgen") | .version')"
+          cargo install wasm-bindgen-cli --version "$version" --locked
+      # ubuntu-latest has clang with the WebAssembly backend; the archiver is
+      # installed under a versioned name only.
+      - name: Point cc-rs at LLVM's archiver
+        run: echo "AR_wasm32_unknown_unknown=$(ls /usr/bin/llvm-ar* | sort -V | tail -n 1)" >> "$GITHUB_ENV"
+      - run: node scripts/build-extension.mjs
+      - run: npm test
+        working-directory: extension

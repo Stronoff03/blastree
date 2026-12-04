@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Blastree</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script type="module" src="sidepanel.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Blastree <span id="version" class="muted"></span></h1>
+    <a href="options.html" target="_blank" class="muted">Settings</a>
+  </header>
+  <p id="target" class="muted">Looking for a pull request…</p>
+  <button id="analyze" type="button" disabled>Analyze</button>
+  <p id="status" role="status"></p>
+  <main id="report"></main>
+  <footer>
+    <p class="muted">Semantic diff only: the blast radius needs the whole repository and is
+      left to the GitHub Action. Files are read through api.github.com and analyzed in this
+      panel; nothing is sent anywhere else.</p>
+    <p id="usage" class="muted"></p>
+  </footer>
+</body>
+</html>
