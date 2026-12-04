@@ -1,0 +1,29 @@
+name: Blastree
+
+# Runs the action from this checkout, with a binary built from source, on
+# Blastree's own pull requests: a live test of the github mode.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  blastree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --locked -p blastree-cli
+      - id: blastree
+        uses: ./
+        with:
+          binary: target/release/blastree
+          sarif-output: blastree.sarif
+      - run: echo "Risk ${{ steps.blastree.outputs.risk-score }} (${{ steps.blastree.outputs.risk-band }})"

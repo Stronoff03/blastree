@@ -11,6 +11,7 @@
 //! Rendering is plain `std::fmt` so output is deterministic and snapshot friendly.
 //! This crate never touches the file system, the network or the environment.
 
+mod annotations;
 mod findings;
 mod json;
 mod markdown;
@@ -19,6 +20,10 @@ mod sarif;
 mod terminal;
 mod text;
 
+pub use annotations::{
+    ANNOTATIONS_PER_REQUEST, Annotation, MAX_ANNOTATIONS, WORKFLOW_COMMANDS_PER_LEVEL, annotations,
+    escape_data, escape_property, workflow_commands,
+};
 pub use findings::{Finding, Rule, Severity, example_chain, findings, impact_sentence};
 pub use json::render_json;
 pub use markdown::{MARKER, render_markdown};

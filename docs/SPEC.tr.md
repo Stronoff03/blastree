@@ -127,7 +127,7 @@ blastree/
 | `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `globset`, `serde`, `serde_json`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
 | `blastree-git` | git CLI çağrıları, merge-base, rename tespiti, içerik okuma, çalışma ağacı modu | `globset` (+ `std::process`) | Hayır |
 | `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-ast`, `blastree-diff`, `blastree-graph`, `serde`, `serde_json` | Evet |
-| `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon (parse → diff → graf → rapor), GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `serde`, `similar` (satır sayımı), `rayon` (paralel parse); Faz 5'te `ureq` (rustls) | Hayır |
+| `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon (parse → diff → graf → rapor), GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `serde`, `serde_json`, `similar` (satır sayımı), `rayon` (paralel parse), `ureq` (rustls + ring, webpki kökleri) | Hayır |
 | `blastree-wasm` | Tarayıcı eklentisi için JS/TS bağlayıcı arayüzü | `blastree-ast`, `blastree-diff`, `wasm-bindgen` | Evet* |
 
 \* Tree-sitter çekirdeği ve gramerleri C kodudur. `wasm32-unknown-unknown` hedefine derlenmeleri clang + wasm hedefi gerektirir; bu Faz 6'dan önce bir **teknik keşif (spike)** ile doğrulanmalıdır. Spike başarısız olursa alternatif: `wasm32-wasip1` hedefi veya parse için `web-tree-sitter` (JS) kullanıp IR'ı köprüden geçirmek.
@@ -1041,7 +1041,9 @@ blastree analyze [--repo <yol>] [--base <rev>] [--head <rev> | --working-tree]
 
 blastree diff <eski-dosya> <yeni-dosya> [--format ...]    # İki dosya; çağrı grafiği yok
 
-blastree github [--event-path <yol>] [--token-env GITHUB_TOKEN] [analyze bayrakları]
+blastree github [--event-path <yol>] [--token-env GITHUB_TOKEN] [--no-comment] [--no-annotations]
+                [--repo] [--config] [--fail-on-breaking] [--max-risk-score] [--max-blast-depth]
+                [--format ...] [--output] [--out-json] [--out-markdown] [--out-sarif]
                                                           # Action modu: yorum + check run + annotation
 
 blastree --version
@@ -1103,7 +1105,9 @@ max_comment_chars = 60000
 
 ### 9.4. Öncelik Sırası
 
-CLI bayrağı > Action girdisi (ortam değişkeni olarak aktarılır) > `.blastree.toml` > yerleşik varsayılanlar.
+CLI bayrağı > Action girdisi > `.blastree.toml` > yerleşik varsayılanlar.
+
+`action.yml` girdileri ortam değişkeni olarak alır (betiğe hiçbir zaman doğrudan yerleştirilmez; kabuk enjeksiyonu olmaz) ve CLI bayraklarına çevirir. Boş bırakılan bir girdi (`max-risk-score: ""`) bayrak üretmez; böylece `.blastree.toml` değeri geçerli kalır. `fail-on-breaking: "false"` dosyadaki `fail_on_breaking = true`'yu kapatmaz (bayrak yalnızca açabilir).
 
 ---
 
@@ -1149,22 +1153,29 @@ jobs:
 
 ### 10.2. `action.yml` (Composite Action)
 
-- Action, **önceden derlenmiş** release binary'sini indiren bir composite action'dır: runner OS/mimarisine uygun arşivi GitHub Releases'ten indirir, SHA-256 doğrular ve `blastree github` çalıştırır.
+- Action, **önceden derlenmiş** release binary'sini indiren bir composite action'dır (`action.yml` + `scripts/install.sh`): runner OS/mimarisine uygun arşivi GitHub Releases'ten indirir, SHA-256 doğrular ve `blastree github` çalıştırır.
+- Arşiv adları sürüm içermez: `blastree-<target>.tar.gz` ve `blastree-<target>.tar.gz.sha256` (`sha256sum` biçimi); böylece `releases/latest/download/...` da çalışır. Arşivin içinde yalnızca `blastree` (`blastree.exe`) vardır.
+- Sürüm seçimi: `version` girdisi; boşsa action `vX.Y.Z` etiketiyle kullanılıyorsa o etiket (`github.action_ref`), aksi halde (`@main`, `@v1`) son release. Arşiv, action'ın geldiği repodan (`github.action_repository`) indirilir.
+- `binary` girdisi indirmeyi atlar ve verilen binary'yi kullanır (kaynaktan derleme; Blastree'nin kendi PR'larındaki canlı test workflow'u `.github/workflows/blastree.yml` bunu kullanır).
+- `tar` göreli yollarla çağrılır: Windows'taki Git Bash `tar`'ı `D:\...` gibi yolları uzak sunucu sanar.
+- **Release workflow'u** (`.github/workflows/release.yml`): `v*.*.*` etiketi push'lanınca çalışır; önce etiketin `blastree-cli` sürümüyle eşleştiğini doğrular, beş hedefi derler (musl hedefleri `musl-tools` ile ve `CC_<hedef>=musl-gcc`; `aarch64` Linux, `ubuntu-24.04-arm` runner'ında yerel olarak; iki macOS hedefi `macos-latest` üzerinde) ve `gh release create --verify-tag` ile arşivleri ve checksum'ları yayımlar. Release profili: `lto = "thin"`, `codegen-units = 1`, `strip = true`.
 - Dockerfile tabanlı action kullanılmaz: `image: Dockerfile` her çalıştırmada Rust derlemesi (dakikalar) demektir ve yalnızca Linux runner'larda çalışır.
 - Release binary'leri: `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-pc-windows-msvc`.
-- **Girdiler:** `github-token`, `fail-on-breaking`, `max-risk-score`, `max-blast-depth`, `enable-annotations`, `enable-comment`, `sarif-output`, `config`, `version`.
-- **Çıktılar:** `risk-score`, `risk-band`, `breaking-count`, `report-json`.
+- **Girdiler:** `github-token` (varsayılan `github.token`), `fail-on-breaking`, `max-risk-score`, `max-blast-depth`, `enable-annotations`, `enable-comment`, `sarif-output`, `config`, `version`, `binary`.
+- **Çıktılar:** `risk-score`, `risk-band`, `breaking-count`, `report-json`. `blastree github` bunları `$GITHUB_OUTPUT`'a yazar; JSON raporu action tarafından `$RUNNER_TEMP/blastree-report.json`'a yazdırılır.
 
 ### 10.3. Revizyonlar
 
 - `actions/checkout`, `pull_request` olayında PR'ın **merge commit'ini** çeker (`GITHUB_SHA` = merge commit). Bu yüzden head SHA olay dosyasından (`pull_request.head.sha`), base SHA `pull_request.base.sha`'dan alınır.
 - Analiz `merge-base(base.sha, head.sha)..head.sha` arasında yapılır. Base dalı PR açıldıktan sonra ilerlese bile o değişiklikler PR'da "geri alınmış" gibi görünmez.
 - Check run ve annotation'lar **head SHA**'ya bağlanır; satır numaraları head dosyalarına aittir.
+- Raporda revizyonlar dal adlarıyla gösterilir (`requested: "main"`, `"feature"`); SHA'lar `sha` alanında kalır. Kaynak bağlantılarının tabanı `$GITHUB_SERVER_URL/{owner}/{repo}/blob/{head_sha}/`'dır (GitHub Enterprise Server için de doğru). API adresi `$GITHUB_API_URL`'den okunur.
+- Olayda `pull_request` yoksa (ör. `push`) komut çıkış kodu 2 ile hata verir. Head SHA'sı yerelde yoksa hata mesajı `fetch-depth: 0` ipucu içerir.
 
 ### 10.4. İdempotent PR Yorumu
 
 - Yorumun ilk satırı gizli işaretçidir: `<!-- blastree:report -->`.
-- PR yorumları sayfalı (`per_page=100`) listelenir; işaretçiyi içeren **ve** yazarı token kimliği olan (ör. `github-actions[bot]`) ilk yorum `PATCH` ile güncellenir; yoksa `POST` ile oluşturulur. Yazar kontrolü, işaretçiyi alıntılayan bir kullanıcı yorumunun ezilmesini önler.
+- PR yorumları sayfalı (`per_page=100`, 100'den az sonuç gelene kadar) listelenir; gövdesi işaretçiyle **başlayan** ve yazarı token kimliği olan ilk yorum `PATCH` ile güncellenir; yoksa `POST` ile oluşturulur. Token kimliği `GET /user` ile alınır; Actions'ın `GITHUB_TOKEN`'ı bir uygulama token'ı olduğundan bu çağrı 401/403 döner ve yazar `github-actions[bot]` kabul edilir. Yazar ve "başlar" kontrolü, işaretçiyi içeren ya da alıntılayan bir kullanıcı yorumunun ezilmesini önler.
 - GitHub yorum gövdesi 65.536 karakterle sınırlıdır. Rapor `report.max_comment_chars`'ı aşarsa bölümler öncelik sırasının tersine (kozmetik detaylar → yapısal detaylar → olası etkilenenler) kırpılır ve tam raporun job summary'de olduğu belirtilir.
 
 **Yorum yapısı:**
@@ -1192,16 +1203,18 @@ Taslakta §5.3 ile §7.3 arasında çelişki vardı (biri her `Behavioral`'a ann
 | `Structural`, `Cosmetic` | — | — | — |
 
 - **Konum:** Annotation, değişikliğin ilk kanıt satırına (`new_line`), kanıt yoksa `new_span`'a basılır; mesaj, özet ve çağrı zinciri içerir. Head'de karşılığı olmayan değişiklikler (ör. referansı kalmamış bir silme) annotation almaz, yalnızca yorumda görünür.
-- **Check run:** Head SHA üzerinde `Blastree` adıyla oluşturulur. `conclusion`: kapı tetiklendiyse `failure`, `BreakingApi` var ama kapılar kapalıysa `neutral`, aksi halde `success`.
-- **Gruplama:** GitHub tek istekte en fazla 50 annotation kabul eder. İlk 50'si oluşturma isteğinde, kalanlar 50'lik `PATCH` istekleriyle eklenir (annotation'lar birikir). Toplam üst sınır 1000; önem sırasına göre (failure → warning → notice, sonra yol/satır) seçilir.
+- **Check run:** Head SHA üzerinde `Blastree` adıyla, `status: completed` olarak oluşturulur. `conclusion`: kapı tetiklendiyse `failure`, `BreakingApi` var ama kapılar kapalıysa `neutral`, aksi halde `success`. `output.title`: `Risk 68/100 (medium): 1 breaking, 2 behavioral`; `output.summary`: Markdown rapor (en fazla 65.535 karakter, §10.4 kırpma kurallarıyla).
+- **Annotation alanları:** `path`, `start_line`, `end_line`, `annotation_level`, `title` (`BLAST001 Breaking API change`), `message` (SARIF mesajıyla aynı). Payload'lar `blastree-report` içinde üretilir (`annotations`, `workflow_commands`).
+- **Gruplama:** GitHub tek istekte en fazla 50 annotation kabul eder. İlk 50'si oluşturma isteğinde, kalanlar 50'lik `PATCH` istekleriyle (aynı başlık ve özetle) eklenir (annotation'lar birikir). Toplam üst sınır 1000; önem sırasına göre (failure → warning → notice, sonra yol/satır) seçilir.
 
 ### 10.6. Fork PR'ları ve Yetkisiz Token
 
-Fork'tan gelen PR'larda `GITHUB_TOKEN` salt okunurdur; yorum ve check run istekleri 403 döner. Bu durumda (veya `head.repo` ≠ `base.repo` tespit edildiğinde):
+Fork'tan gelen PR'larda `GITHUB_TOKEN` salt okunurdur; yorum ve check run istekleri 403 döner.
 
-- Rapor Markdown'u `$GITHUB_STEP_SUMMARY` dosyasına yazılır.
-- Annotation'lar workflow komutlarıyla basılır: `::error file=<yol>,line=<n>,title=<başlık>::<mesaj>` (GitHub'ın adım başına 10 `error` + 10 `warning` ve iş başına 50 annotation sınırına uyularak, önem sırasına göre).
-- Yetki hatası işi başarısız yapmaz; uyarı olarak loglanır. Çıkış kodu yalnızca kapılara göre belirlenir.
+- Rapor Markdown'u **her zaman** `$GITHUB_STEP_SUMMARY` dosyasına eklenir (yetki olsun olmasın; job sayfasında tam rapor).
+- `head.repo` ≠ `base.repo` (veya head reposu silinmiş) ise API'ye hiç yazılmaz ve bir `::notice` ile açıklanır. Token ortam değişkeni (`--token-env`, varsayılan `GITHUB_TOKEN`) boşsa da aynı yol izlenir (`::warning`).
+- Yorum veya check run isteği herhangi bir nedenle başarısız olursa (401/403/404 yetki ipucuyla, diğer hatalar olduğu gibi) bir `::warning` basılır; iş başarısız olmaz. Çıkış kodu yalnızca kapılara göre belirlenir.
+- Check run oluşturulamadıysa annotation'lar workflow komutlarıyla basılır: `::error file=<yol>,line=<n>,endLine=<m>,title=<başlık>::<mesaj>` (`warning`, `notice` aynı biçimde). GitHub'ın adım başına sınırları nedeniyle her seviyeden en fazla 10 komut, önem sırasına göre; kalanlar tek bir `::notice` ile sayılır. Değerler GitHub'ın kurallarıyla kaçırılır (`%`, `\r`, `\n`; özelliklerde ayrıca `:` ve `,`).
 
 ### 10.7. SARIF 2.1.0
 
@@ -1237,7 +1250,7 @@ Fork'tan gelen PR'larda `GITHUB_TOKEN` salt okunurdur; yorum ve check run istekl
 
 - **Kod çalıştırılmaz:** Yalnızca parse edilir; analiz edilen repo içindeki hiçbir script, hook veya yapılandırma çalıştırılmaz.
 - **Sıfır kod sızdırma:** Tüm analiz kullanıcının runner'ında yerel olarak çalışır; kaynak kod hiçbir üçüncü taraf sunucuya veya LLM API'sine gönderilmez. Tek ağ trafiği `github` modunda GitHub API'sinedir.
-- Token asla loglanmaz; `tracing` çıktılarında `Authorization` başlıkları maskelenir.
+- Token asla loglanmaz: yalnızca `Authorization: Bearer` başlığında gönderilir; hata mesajları yöntem, yol, HTTP durumu ve API'nin `message` alanından oluşur (testler token'ın stdout/stderr'de geçmediğini doğrular). `tracing` kullanılmaz.
 - git çağrıları sabit, güvenli bayraklarla yapılır (`-c core.quotepath=off`, `-z` NUL ayraçlı çıktı, kullanıcı `diff.external`/`textconv` ayarlarını devre dışı bırakan `--no-ext-diff --no-textconv`).
 
 ### 11.4. Kod Kalitesi Kapıları
@@ -1299,6 +1312,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 ### Faz 5 — GitHub Action, Check Run Annotation'ları ve Canlı Test
 - **Yapılacaklar:** `blastree github` modu (idempotent yorum, check run + 50'lik annotation grupları, fork fallback'i), release workflow'u (çok platformlu binary'ler + SHA-256), composite `action.yml`.
 - **Kabul kriteri:** Test reposunda açılan bir PR'da Action otomatik tetiklenir; tekrar push'ta yorum güncellenir (yeni yorum açılmaz); `BreakingApi` ve yüksek etkili satırlar *Files Changed* ekranında satır içi annotation olarak görünür; fork PR'ında rapor job summary'ye düşer.
+- **Notlar:** GitHub API istemcisi `ureq` ile senkron çalışır (`blastree-cli/src/github/`). Uçtan uca testler (`crates/blastree-cli/tests/github.rs`) gerçek git repolarında `blastree github`'ı localhost'taki sahte bir GitHub API'sine karşı çalıştırır: yorum oluşturma ve kendi yorumunu güncelleme (alıntı ve başka kullanıcının yorumu atlanır), check run gövdesi ve `conclusion`, 60 annotation'ın 50 + 10 olarak bölünmesi, fork ve 403 fallback'leri, token yokken davranış, `$GITHUB_OUTPUT` ve step summary. `scripts/install.sh`, `file://` adresli yerel bir sahte release ile (`BLASTREE_RELEASE_URL`) denenir. Canlı kabul testi, repo GitHub'a push'lanıp bir PR açılınca `.github/workflows/blastree.yml` ile yapılır; release workflow'u ilk `v*` etiketinde doğrulanır.
 
 ### Faz 6 (Opsiyonel) — WASM ve Tarayıcı Eklentisi
 - **Yapılacaklar:** Önce tree-sitter'ın `wasm32` hedefine derlenmesi için teknik keşif (spike); ardından `blastree-wasm` ve GitHub PR sayfasına "Semantik Görünüm" sekmesi ekleyen Manifest V3 eklentisi.

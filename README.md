@@ -2,7 +2,7 @@
 
 AST tabanlı semantik diff ve etki alanı (blast radius) motoru. Pull request'leri satır satır değil, derleyicinin gördüğü sözdizimi ağacı üzerinden karşılaştırır; biçim ve taşıma gürültüsünü ayıklar, gerçek mantık değişikliklerini sınıflandırır ve her değişikliğin projede hangi çağırıcıları, giriş noktalarını ve testleri etkilediğini deterministik olarak hesaplar.
 
-> **Durum:** Faz 4 — `blastree-ast` (parse, kanonik IR, Merkle hash, TS/TSX/JS/Python adaptörleri), `blastree-diff` (dört fazlı ağaç eşleme, sembol seviyesine toplama, değişiklik sınıflandırma, satır atfı), `blastree-graph` (modül çözümleme, güven etiketli çağrı grafiği, sarkan referanslar, etki alanı, risk skoru), `blastree-git` (git CLI, merge-base, rename tespiti, çalışma ağacı modu), `blastree-report` (terminal, JSON, Markdown, SARIF 2.1.0) ve `blastree analyze` / `blastree diff` komutları tamam. GitHub Action modu Faz 5'te.
+> **Durum:** Faz 5 — parse ve kanonik IR (`blastree-ast`), semantik diff (`blastree-diff`), çağrı grafiği ve risk skoru (`blastree-graph`), git okuma (`blastree-git`), terminal/JSON/Markdown/SARIF raporları (`blastree-report`), `analyze` / `diff` / `github` komutları ve GitHub Action (`action.yml`) tamam. Canlı GitHub testi ve ilk release henüz yapılmadı.
 >
 > Tam şartname: [docs/SPEC.tr.md](docs/SPEC.tr.md)
 
@@ -49,6 +49,31 @@ blastree diff old/pricing.ts new/pricing.ts
 ```
 
 Ayarlar repo kökündeki `.blastree.toml` dosyasından okunur (bkz. şartname §9.3).
+
+## GitHub Action
+
+```yaml
+name: Blastree
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+jobs:
+  blastree:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0   # merge-base için tüm geçmiş gerekir
+      - uses: <owner>/blastree@v0.1.0
+        with:
+          fail-on-breaking: "true"
+```
+
+Action PR'a tek bir yorum yazar (sonraki push'larda aynı yorumu günceller), satır içi annotation'lı bir `Blastree` check run'ı oluşturur ve raporu job summary'ye ekler. Fork'tan gelen PR'larda token salt okunur olduğu için rapor job summary'de, bulgular adım annotation'ları olarak görünür. Girdiler ve çıktılar için bkz. [action.yml](action.yml) ve şartname §10.
 
 ## Lisans
 

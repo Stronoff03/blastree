@@ -18,13 +18,14 @@ blastree-report.workspace = true
 clap.workspace = true
 rayon.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 similar.workspace = true
 toml.workspace = true
+ureq.workspace = true
 
 [dev-dependencies]
 insta.workspace = true
 jsonschema.workspace = true
-serde_json.workspace = true
 
 [lints]
 workspace = true

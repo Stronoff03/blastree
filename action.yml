@@ -1,0 +1,91 @@
+name: Blastree
+description: Semantic diff and blast radius analysis for pull requests (TypeScript, JavaScript, Python).
+branding:
+  icon: git-pull-request
+  color: orange
+
+inputs:
+  github-token:
+    description: 'Token for the pull request comment and the check run. Needs `pull-requests: write` and `checks: write`.'
+    default: ${{ github.token }}
+  fail-on-breaking:
+    description: Fail the job when a breaking API change is found ("true" or "false").
+    default: "false"
+  max-risk-score:
+    description: Fail the job when the risk score (0-100) is above this value. Empty keeps the risk gate of .blastree.toml.
+    default: ""
+  max-blast-depth:
+    description: Maximum call chain length of the blast radius. Empty keeps .blastree.toml or the default (5).
+    default: ""
+  enable-annotations:
+    description: Create a check run with line annotations ("true" or "false").
+    default: "true"
+  enable-comment:
+    description: Create or update the pull request comment ("true" or "false").
+    default: "true"
+  sarif-output:
+    description: Also write a SARIF 2.1.0 file to this path, for github/codeql-action/upload-sarif.
+    default: ""
+  config:
+    description: Configuration file; defaults to .blastree.toml in the repository root.
+    default: ""
+  version:
+    description: Release to download, e.g. "v0.2.0". Defaults to the tag this action is used at, else the latest release.
+    default: ""
+  binary:
+    description: Path to an existing blastree binary; skips the download (for building from source).
+    default: ""
+
+outputs:
+  risk-score:
+    description: Risk score, 0-100.
+    value: ${{ steps.run.outputs.risk-score }}
+  risk-band:
+    description: low, medium or high.
+    value: ${{ steps.run.outputs.risk-band }}
+  breaking-count:
+    description: Number of breaking API changes.
+    value: ${{ steps.run.outputs.breaking-count }}
+  report-json:
+    description: Path of the JSON report.
+    value: ${{ steps.run.outputs.report-json }}
+
+runs:
+  using: composite
+  steps:
+    - name: Install Blastree
+      id: install
+      shell: bash
+      env:
+        BLASTREE_VERSION: ${{ inputs.version }}
+        BLASTREE_BINARY: ${{ inputs.binary }}
+        BLASTREE_ACTION_REF: ${{ github.action_ref }}
+        BLASTREE_ACTION_REPOSITORY: ${{ github.action_repository }}
+      run: bash "$GITHUB_ACTION_PATH/scripts/install.sh"
+
+    - name: Run Blastree
+      id: run
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        BLASTREE_BIN: ${{ steps.install.outputs.bin }}
+        INPUT_FAIL_ON_BREAKING: ${{ inputs.fail-on-breaking }}
+        INPUT_MAX_RISK_SCORE: ${{ inputs.max-risk-score }}
+        INPUT_MAX_BLAST_DEPTH: ${{ inputs.max-blast-depth }}
+        INPUT_ENABLE_ANNOTATIONS: ${{ inputs.enable-annotations }}
+        INPUT_ENABLE_COMMENT: ${{ inputs.enable-comment }}
+        INPUT_SARIF_OUTPUT: ${{ inputs.sarif-output }}
+        INPUT_CONFIG: ${{ inputs.config }}
+      # Inputs arrive as environment variables, never interpolated into the
+      # script, so they cannot inject shell code.
+      run: |
+        set -euo pipefail
+        args=(github --out-json "$RUNNER_TEMP/blastree-report.json")
+        [[ "$INPUT_FAIL_ON_BREAKING" == "true" ]] && args+=(--fail-on-breaking)
+        [[ -n "$INPUT_MAX_RISK_SCORE" ]] && args+=(--max-risk-score "$INPUT_MAX_RISK_SCORE")
+        [[ -n "$INPUT_MAX_BLAST_DEPTH" ]] && args+=(--max-blast-depth "$INPUT_MAX_BLAST_DEPTH")
+        [[ "$INPUT_ENABLE_ANNOTATIONS" == "false" ]] && args+=(--no-annotations)
+        [[ "$INPUT_ENABLE_COMMENT" == "false" ]] && args+=(--no-comment)
+        [[ -n "$INPUT_SARIF_OUTPUT" ]] && args+=(--out-sarif "$INPUT_SARIF_OUTPUT")
+        [[ -n "$INPUT_CONFIG" ]] && args+=(--config "$INPUT_CONFIG")
+        "$BLASTREE_BIN" "${args[@]}"
