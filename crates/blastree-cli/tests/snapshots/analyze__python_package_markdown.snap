@@ -1,0 +1,50 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: markdown
+---
+<!-- blastree:report -->
+## Blastree: 58/100 — Medium risk
+
+`main (4edf37a91518)` → `HEAD (fa84422d5c60)` · 1 file files changed, 1 analyzed on the AST · +1 −5 lines
+
+- **Noise:** 4 of 6 changed lines (66%) are cosmetic or structural.
+- **Changes:** 0 breaking, 2 behavioral, 0 structural, 0 cosmetic.
+
+### Review first
+
+| Category | Change | Location | Callers |
+| :--- | :--- | :--- | :--- |
+| behavioral | Changed function `rate` | `app/pricing.py:1-2` | 3 definite, 2 possible |
+| behavioral | Removed function `_legacy_rate` | `app/pricing.py` (deleted) | 1 definite, 0 possible |
+
+### Blast radius
+
+| Changed symbol | Definite | Possible | Entry points | Tests | Example chain |
+| :--- | ---: | ---: | :--- | ---: | :--- |
+| `app/pricing.py::_legacy_rate` | 1 | 0 | — | 0 | `legacy_report ← _legacy_rate` |
+| `app/pricing.py::rate` | 3 | 2 | `total` (public API), `get_total` (HTTP route), `<module>` (main) | 1 | `get_total ← Checkout.price ← total ← rate` |
+
+### Dangling references
+
+- `app/report.py:1` still uses `_legacy_rate` from `app/pricing.py`
+- `app/report.py:5` still uses `_legacy_rate` from `app/pricing.py`
+
+<details><summary>Risk score breakdown</summary>
+
+| Term | Count | Points |
+| :--- | ---: | ---: |
+| behavioral_change | 2 | +16 |
+| direct_caller | 2 | +8 |
+| indirect_caller | 1 | +2 |
+| possible_indirect_caller | 2 | +2 |
+| entry_point | 3 | +30 |
+
+</details>
+
+<details><summary>Possible callers (2)</summary>
+
+- `app/pricing.py::rate`
+  - `app/api.py:16` `get_total` (hop 3): `get_total ← Checkout.price ← total ← rate`
+  - `main.py:1` `<module>` (hop 4): `<module> ← get_total ← Checkout.price ← total ← rate`
+
+</details>

@@ -88,6 +88,8 @@ pub struct BlastRadiusItem {
 pub struct BlastRadius {
     pub change_id: String,
     pub changed_symbol: SymbolKey,
+    /// Set when the changed symbol is itself an entry point.
+    pub entry_point: Option<EntryPointKind>,
     /// `Exact` and `SameModule` chains.
     pub definite: Vec<BlastRadiusItem>,
     /// `Heuristic` chains.

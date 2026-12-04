@@ -126,8 +126,8 @@ blastree/
 | `blastree-diff` | Eşleme, aksiyon türetme, sembol toplama, sınıflandırma, satır atfı | `blastree-ast`, `similar`, `blake3`, `serde` | Evet* |
 | `blastree-graph` | Modül çözümleme, `EdgeConfidence` etiketli graf, hayalet düğümler, reverse BFS, risk skoru | `blastree-ast`, `blastree-diff`, `globset`, `serde`, `serde_json`, `rayon` (opsiyonel `parallel` özelliği) | Evet* (`--no-default-features`) |
 | `blastree-git` | git CLI çağrıları, merge-base, rename tespiti, içerik okuma, çalışma ağacı modu | `globset` (+ `std::process`) | Hayır |
-| `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-diff`, `blastree-graph`, `serde_json` | Evet |
-| `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon, GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `ureq` (rustls), `tracing`, `tracing-subscriber` | Hayır |
+| `blastree-report` | Terminal, JSON, Markdown, SARIF 2.1.0, Check Run annotation payload'ları | `blastree-ast`, `blastree-diff`, `blastree-graph`, `serde`, `serde_json` | Evet |
+| `blastree-cli` | `clap` arayüzü, konfigürasyon, orkestrasyon (parse → diff → graf → rapor), GitHub API, exit code yönetimi | Tüm crate'ler, `clap`, `toml`, `serde`, `similar` (satır sayımı), `rayon` (paralel parse); Faz 5'te `ureq` (rustls) | Hayır |
 | `blastree-wasm` | Tarayıcı eklentisi için JS/TS bağlayıcı arayüzü | `blastree-ast`, `blastree-diff`, `wasm-bindgen` | Evet* |
 
 \* Tree-sitter çekirdeği ve gramerleri C kodudur. `wasm32-unknown-unknown` hedefine derlenmeleri clang + wasm hedefi gerektirir; bu Faz 6'dan önce bir **teknik keşif (spike)** ile doğrulanmalıdır. Spike başarısız olursa alternatif: `wasm32-wasip1` hedefi veya parse için `web-tree-sitter` (JS) kullanıp IR'ı köprüden geçirmek.
@@ -511,6 +511,7 @@ pub struct BlastRadiusItem {
 pub struct BlastRadius {
     pub change_id: String,
     pub changed_symbol: SymbolKey,
+    pub entry_point: Option<EntryPointKind>, // Değişen sembolün kendisi giriş noktasıysa
     pub definite: Vec<BlastRadiusItem>,     // Exact / SameModule
     pub possible: Vec<BlastRadiusItem>,     // Heuristic
     pub dangling_references: Vec<Location>, // §7.4
@@ -575,10 +576,21 @@ pub struct AnalysisReport {
     pub head: RevisionInfo,               // { requested: "HEAD", sha: "..." } veya working tree
     pub stats: Stats,
     pub changes: Vec<SemanticChange>,     // (file_path, satır, symbol, id) sırasıyla
-    pub blast_radius: Vec<BlastRadius>,
+    pub blast_radius: Vec<BlastRadius>,   // Her Behavioral/BreakingApi değişiklik için bir kayıt
+    pub dangling: Vec<DanglingGroup>,     // Head'in hâlâ kullandığı, yalnızca base'de olan semboller (§7.4)
     pub risk: RiskAssessment,
-    pub non_ast_files: Vec<NonAstFile>,   // Desteklenmeyen / hariç tutulan / fallback dosyalar
-    pub warnings: Vec<Warning>,           // Parse hatası, limit aşımı, çözülemeyen import sayısı...
+    pub non_ast_files: Vec<NonAstFile>,   // Desteklenmeyen / hariç tutulan / fallback dosyalar, yola göre sıralı
+    pub warnings: Vec<Warning>,           // Parse hatası, tsconfig okunamadı...; (dosya, mesaj) sıralı
+}
+
+pub struct RevisionInfo {
+    pub requested: String,                // Kullanıcının verdiği ad; çalışma ağacı için "WORKING_TREE"
+    pub sha: Option<String>,              // base: merge-base SHA'sı; çalışma ağacında head için null
+}
+
+pub struct Warning {
+    pub file_path: Option<String>,        // Dosyaya bağlı olmayan uyarılarda null
+    pub message: String,
 }
 
 pub struct Stats {
@@ -590,8 +602,9 @@ pub struct Stats {
     pub lines_structural: u32,
     pub lines_semantic: u32,
     pub noise_ratio_percent: u8,          // (cosmetic + structural) / toplam, aşağı yuvarlanır
-    pub changes_by_category: CategoryCounts,
+    pub changes_by_category: CategoryCounts, // { breaking_api, behavioral, structural, cosmetic }
     pub unresolved_dynamic_calls: u32,
+    pub unresolved_imports: u32,          // Hiçbir dosyaya çözülemeyen göreli importlar
 }
 
 pub struct RiskAssessment {
@@ -601,13 +614,16 @@ pub struct RiskAssessment {
 }
 
 pub struct NonAstFile {
-    pub path: String,
+    pub path: String,                     // Head yolu (silinen dosyada base yolu)
+    pub old_path: Option<String>,         // Yeniden adlandırmada base yolu
     pub reason: NonAstReason,             // unsupported_language | excluded | too_large | binary
                                           // | non_utf8 | node_limit | parse_errors
     pub lines_added: u32,
     pub lines_deleted: u32,
 }
 ```
+
+`files_changed` git'in değişen dosya sayısıdır (rename tek dosya); `files_analyzed` bunlardan AST üzerinde analiz edilenlerdir. `lines_added`/`lines_deleted` her değişen dosya için `similar` (Myers) satır farkıyla sayılır; binary dosyalarda 0'dır. `lines_cosmetic`/`lines_structural`/`lines_semantic` yalnızca AST ile analiz edilen dosyaları kapsar (§6.9).
 
 JSON'da enum değerleri `snake_case` yazılır (ör. `"category": "breaking_api"`). Şemada geriye uyumsuz her değişiklik `schema_version`'ı artırır.
 
@@ -639,8 +655,9 @@ Her değişen dosya için sırasıyla:
 
 Eşleşmeyenler → `unsupported_language`. Bu adımlardan elenen dosyalar sessizce atlanmaz; raporun "AST dışı dosyalar" bölümünde satır istatistikleriyle listelenir.
 
-7. **Parse hataları:** Tree-sitter hata toleranslıdır ve `ERROR`/`MISSING` düğümleri üretir. Hata düğümleri toplam düğümlerin %5'ini aşarsa veya değişen bir sembolün içindeyse dosya `parse_errors` nedeniyle satır bazlı özete düşer; aksi halde analiz sürer ve bir uyarı eklenir.
-8. **Düğüm limiti:** IR düğüm sayısı `analysis.max_nodes`'u (varsayılan 50.000) aşan veya 1.500'den derin iç içe yapı içeren dosyalar diff için satır bazlı özete düşer (`node_limit`), çağrı grafiği indekslemesine yine dahil edilir.
+7. **Parse hataları:** Tree-sitter hata toleranslıdır ve `ERROR`/`MISSING` düğümleri üretir. Hata düğümleri IR düğümlerinin %5'ini aşarsa dosya `parse_errors` nedeniyle satır bazlı özete düşer; aksi halde analiz sürer ve dosyaya bağlı bir uyarı eklenir (yalnızca head tarafı için).
+8. **Düğüm limiti:** IR düğüm sayısı `analysis.max_nodes`'u (varsayılan 50.000) aşan veya 1.500'den derin iç içe yapı içeren dosyalar satır bazlı özete düşer (`node_limit`). Parse edilemedikleri için çağrı grafiğine de girmezler; bu dosyalara giden kenarlar eksik kalır.
+9. **İki taraf birlikte:** Değişen bir dosyanın base veya head tarafı yukarıdaki adımlardan birinde elenirse dosya bütünüyle AST dışıdır (neden, önce head tarafından alınır). Elenmeyen ve parse edilen taraf yine de çağrı grafiğine girer. Değişmemiş head dosyaları aynı politikadan geçer; elenenler sessizce grafiğin dışında kalır.
 
 > **Zaman sınırı yoktur.** Süre tabanlı kesmeler makineden makineye farklı çıktı üretir ve determinizmi bozar; yalnızca bayt ve düğüm sayısı limitleri kullanılır.
 
@@ -1032,7 +1049,10 @@ blastree --version
 
 - `--base` varsayılanı: `origin/HEAD`'in işaret ettiği dal; yoksa `main`, o da yoksa `master`. Karşılaştırma her zaman `merge-base(base, head)` ile yapılır.
 - `--head` varsayılanı `HEAD`. `--working-tree`: head = çalışma dizininin mevcut hali (commit'lenmemiş ve `.gitignore`'da olmayan izlenmeyen dosyalar dahil).
-- `--format` stdout'a yazılan biçimdir (varsayılan `terminal`); `--out-*` bayrakları aynı çalıştırmada ek dosyalar üretir.
+- `--format` stdout'a yazılan biçimdir (varsayılan `terminal`); `--output` bunu bir dosyaya yönlendirir; `--out-*` bayrakları aynı çalıştırmada ek dosyalar üretir. Terminal biçimi renk içermez (snapshot ve log dostu).
+- `--max-blast-depth` en az 1'dir; `--max-risk-score` 0–100 aralığı dışında argüman hatasıdır (çıkış kodu 2).
+- Hata mesajları stderr'e `blastree: error: <mesaj>` biçiminde yazılır; tetiklenen kapılar `blastree: gate failed: ...` satırıyla açıklanır.
+- `diff`: iki dosya aynı görüntü yoluyla (yeni dosyanın verildiği yol) parse edilir, böylece aynı dosyanın iki sürümü gibi eşlenir. Çağrı grafiği yoktur; risk yalnızca değişiklik sayılarından hesaplanır (`breaking_change`, `behavioral_change`). `.blastree.toml` otomatik aranmaz; yalnızca `--config` verilirse `[analysis]` ve `[report]` uygulanır. Çıkış kodu kapı içermez (0 veya 2).
 
 ### 9.2. Çıkış Kodları
 
@@ -1044,7 +1064,7 @@ blastree --version
 
 ### 9.3. Konfigürasyon Dosyası (`.blastree.toml`)
 
-Repo kökünde aranır (veya `--config`). Bilinmeyen anahtarlar hatadır (çıkış kodu 2).
+Repo kökünde aranır (veya `--config`; verilen dosya yoksa hata). Bilinmeyen anahtarlar ve aralık dışı değerler (`max_risk_score > 100`, `max_depth = 0`) hatadır (çıkış kodu 2). Belirtilmeyen her anahtar yerleşik varsayılanı kullanır. `[gates]` değerleri CLI bayraklarıyla birleşir: `fail_on_breaking` bayrak **veya** dosyada açıksa etkindir; `--max-risk-score` dosyadaki değeri ezer.
 
 ```toml
 [analysis]
@@ -1152,7 +1172,12 @@ jobs:
 2. **Öncelikli inceleme listesi:** Yalnızca `BreakingApi` ve `Behavioral` değişiklikler; her biri `https://github.com/{owner}/{repo}/blob/{head_sha}/{yol}#L{a}-L{b}` bağlantısıyla.
 3. **Etki alanı tablosu:** Değişen sembol | kesin etkilenenler | olası etkilenenler | giriş noktaları | etkilenen testler | örnek çağrı zinciri.
 4. **Sarkan referanslar:** Silinen/taşınan sembolleri hâlâ kullanan konumlar.
-5. **Katlanabilir detaylar (`<details>`):** Taşımalar (`Moved`, `CrossFileMoved`), yapısal değişiklikler, kozmetik özet, AST dışı dosyalar, uyarılar.
+5. **Katlanabilir detaylar (`<details>`):** Risk skoru dökümü, taşımalar (`Moved`, `CrossFileMoved`), yapısal değişiklikler, kozmetik özet (`report.show_cosmetic = true` ise tek tek liste), olası etkilenenler, AST dışı dosyalar, uyarılar.
+
+- Öncelikli inceleme listesi önce `BreakingApi`, sonra kesin çağırıcı sayısına göre sıralanır ve en fazla 50 satırdır; kalanlar sayıyla belirtilir.
+- Sembol adları ve çağrı zincirleri satır içi kod olarak yazılır (`<module>` gibi adlar HTML sanılmasın diye); tablo hücrelerinde `|` kaçırılır.
+- Bağlantılar yalnızca bağlantı tabanı verildiğinde (Faz 5, `github` modu) üretilir; CLI'da konumlar düz metindir. Silinen semboller bağlantısız `(deleted)` olarak gösterilir.
+- Kırpma sırası: kozmetik → yapısal (taşımalar dahil) → olası etkilenenler. Hâlâ sınırı aşarsa metin satır sınırında kesilir. Her iki durumda sona kırpma notu eklenir.
 
 ### 10.5. Check Run, Annotation ve SARIF Eşleme Tablosu
 
@@ -1162,7 +1187,7 @@ Taslakta §5.3 ile §7.3 arasında çelişki vardı (biri her `Behavioral`'a ann
 | :--- | :--- | :--- | :--- |
 | `BreakingApi` | `failure` | `error` | `BLAST001` breaking-api |
 | Sarkan referans (head'deki referans konumunda) | `failure` | `error` | `BLAST002` dangling-reference |
-| `Behavioral` ve (≥3 kesin çağırıcı **veya** bir giriş noktasını etkiliyor) | `warning` | `warning` | `BLAST003` high-impact-behavior |
+| `Behavioral` ve (≥3 kesin çağırıcı **veya** değişen sembol ya da etki alanındaki bir sembol giriş noktası) | `warning` | `warning` | `BLAST003` high-impact-behavior |
 | Diğer `Behavioral` (`CrossFileMovedAndUpdated` / `MovedAndUpdated` dahil) | `notice` | `note` | `BLAST004` behavior-change |
 | `Structural`, `Cosmetic` | — | — | — |
 
@@ -1180,10 +1205,12 @@ Fork'tan gelen PR'larda `GITHUB_TOKEN` salt okunurdur; yorum ve check run istekl
 
 ### 10.7. SARIF 2.1.0
 
-- `version: "2.1.0"`, `$schema` alanı, `runs[0].tool.driver` içinde `name: "Blastree"`, `version`, `informationUri` ve §10.5'teki kurallar (`rules`).
-- Her sonuç: `ruleId`, `level`, `message.text`, `locations[].physicalLocation` (`artifactLocation.uri` repo köküne göre, `uriBaseId: "%SRCROOT%"`; `region.startLine/endLine`), `partialFingerprints: { "blastree/v1": <change.id> }`, `properties: { category, action, symbol }`.
+- `version: "2.1.0"`, `$schema: "https://json.schemastore.org/sarif-2.1.0.json"`, `runs[0].tool.driver` içinde `name: "Blastree"`, `version`, `semanticVersion` ve §10.5'teki dört kural (`rules`: `id`, `name`, `shortDescription`, `fullDescription`, `defaultConfiguration.level`). `informationUri`, projenin herkese açık bir adresi olana kadar yazılmaz (alan opsiyoneldir).
+- Her sonuç: `ruleId`, `ruleIndex`, `level`, `message.text`, `locations[].physicalLocation` (`artifactLocation.uri` repo köküne göre ve yüzde kodlamalı, `uriBaseId: "%SRCROOT%"`; `region.startLine/endLine`), `partialFingerprints: { "blastree/v1": ... }`, `properties: { category, action, symbol }` (sarkan referanslarda yalnızca `symbol`).
+- Parmak izi satır numarası içermez: değişikliklerde `change.id`; sarkan referanslarda `<sahibi olan change.id veya base sembolü>:<yol>:<dosyadaki sıra>`.
+- Sonuçlar (önem, yol, satır, kural, parmak izi) sırasıyla yazılır. Mesaj: değişiklik özeti, varsa kırıcı kanıtların ayrıntısı ve etki cümlesi ("Affects 3 definite and 1 possible callers, e.g. a <- b <- c."). Örnek zincir önce route/main/job giriş noktasına ulaşan, sonra herhangi bir giriş noktasına ulaşan, sonra en derin kesin, sonra ilk olası zincirdir.
 - Zaman damgası içeren alanlar (`invocations` vb.) yazılmaz (determinizm).
-- Testlerde resmi SARIF 2.1.0 JSON şemasına karşı doğrulanır (şema dosyası repoya eklenir).
+- Testlerde resmi SARIF 2.1.0 JSON şemasına karşı doğrulanır: `tests/fixtures/sarif/sarif-schema-2.1.0.json` (OASIS `sarif-spec` deposu, errata01), `jsonschema` crate'i ile ağ erişimi olmadan.
 
 ---
 
@@ -1237,7 +1264,7 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - Prettier/Black'ten geçirilmiş dosya → tamamı `Cosmetic`
    - Dinamik çağrı → `Heuristic`; barrel üzerinden import → `SameModule`; JSX kullanımı → kenar
 3. **Formatlayıcı korpusu:** Gerçek Prettier ve Black çıktıları (çevrimdışı üretilip commit'lenmiş) üzerinde kozmetik tespit oranı ölçülür; hedef %100.
-4. **Determinizm testi:** Aynı analiz iki kez ve Linux/Windows'ta çalıştırılır; çıktılar bayt-bayt eşit olmalıdır.
+4. **Determinizm testi:** Aynı analiz iki kez ve Linux/Windows'ta çalıştırılır; çıktılar bayt-bayt eşit olmalıdır. Uçtan uca testler (`crates/blastree-cli/tests/analyze.rs`) `CARGO_TARGET_TMPDIR` altında gerçek git repoları kurar: base `main`'e, head `feature`'a commit'lenir; yazar, tarih ve git konfigürasyonu sabitlenir (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), böylece commit SHA'ları ve snapshot'lar her makinede aynıdır. Dosyalar `fs::copy` ile değil yeniden yazılarak oluşturulur: Windows'ta kopya kaynak dosyanın değiştirilme zamanını korur ve aynı boyutlu bir değişiklik git index'ine değişmemiş görünür.
 5. **Şema doğrulama:** SARIF çıktısı resmi 2.1.0 şemasına, JSON çıktısı `schema_version: 1` sözleşmesine karşı doğrulanır.
 6. **Gerçek PR regresyon seti:** Açık kaynak TypeScript ve Python repolarından en az 10 gerçek refactor/bugfix PR'ı; yanlış pozitif oranı ölçülür. Hedef: `BreakingApi` yanlış pozitif oranı < %5.
 7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
@@ -1267,6 +1294,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 ### Faz 4 — `blastree-git`, `blastree-report` ve `blastree-cli` Entegrasyonu
 - **Yapılacaklar:** git CLI arka ucu (merge-base, rename tespiti, içerik okuma, çalışma ağacı modu), Terminal/JSON/Markdown/SARIF raporlayıcıları, `.blastree.toml`, `analyze` ve `diff` komutları, çıkış kodları.
 - **Kabul kriteri:** `blastree analyze --base main --head HEAD --format sarif` resmi şemaya uygun SARIF 2.1.0 üretir; `--format markdown` gerçek bir Git reposunda okunabilir özet basar; determinizm testi (§12.4) geçer.
+- **Notlar:** Orkestrasyon (`pipeline.rs`: dosya politikası, paralel parse, diff, graf, istatistik) `blastree-cli` içindedir; `blastree-report` yalnızca model ve saf render içerir. `blastree-git` git'i sabit bayraklarla çağırır (`-c core.quotepath=off -c core.autocrlf=false`, `--no-ext-diff --no-textconv --no-color`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`); dosya içeriklerini `cat-file --batch` ile okur, `.gitattributes` için `check-attr --stdin` kullanır, kopya tespitindeki `C` kayıtlarını eklenmiş dosya sayar ve sembolik linkleri atlar. Uçtan uca testler graf senaryolarını (§13 Faz 3) gerçek repolarda çalıştırır ve terminal/JSON/Markdown/SARIF çıktılarını snapshot'lar; kapılar, geçersiz konfigürasyon, `analysis.exclude`, çalışma ağacı modu (izlenmeyen dosyalar dahil) ve `diff` komutu ayrıca test edilir. GitHub bağlantıları (`link_base`) ve annotation payload'ları Faz 5'tedir.
 
 ### Faz 5 — GitHub Action, Check Run Annotation'ları ve Canlı Test
 - **Yapılacaklar:** `blastree github` modu (idempotent yorum, check run + 50'lik annotation grupları, fork fallback'i), release workflow'u (çok platformlu binary'ler + SHA-256), composite `action.yml`.

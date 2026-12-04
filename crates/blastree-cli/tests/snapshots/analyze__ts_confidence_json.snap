@@ -1,0 +1,296 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: "repo.analyze(&[\"--format\", \"json\"], 0)"
+---
+{
+  "schema_version": 1,
+  "tool_version": "0.1.0",
+  "base": {
+    "requested": "main",
+    "sha": "94d3194e8ab74ae6f8bf59e9320c1173bd779c70"
+  },
+  "head": {
+    "requested": "HEAD",
+    "sha": "1d1eaf04f62d3790d9ae1d628f4cda09d0abac78"
+  },
+  "stats": {
+    "files_changed": 2,
+    "files_analyzed": 2,
+    "lines_added": 2,
+    "lines_deleted": 2,
+    "lines_cosmetic": 0,
+    "lines_structural": 0,
+    "lines_semantic": 4,
+    "noise_ratio_percent": 0,
+    "changes_by_category": {
+      "breaking_api": 0,
+      "behavioral": 2,
+      "structural": 0,
+      "cosmetic": 0
+    },
+    "unresolved_dynamic_calls": 0,
+    "unresolved_imports": 0
+  },
+  "changes": [
+    {
+      "id": "a51a713c5324d292",
+      "file_path": "src/engine.ts",
+      "old_file_path": null,
+      "symbol": "PriceEngine.compute",
+      "old_symbol": null,
+      "role": "method_def",
+      "action": "updated",
+      "category": "behavioral",
+      "is_exported": true,
+      "old_span": {
+        "start": 2,
+        "end": 4
+      },
+      "new_span": {
+        "start": 2,
+        "end": 4
+      },
+      "evidence": [
+        {
+          "kind": "literal_changed",
+          "category": "behavioral",
+          "old_line": 3,
+          "new_line": 3,
+          "detail": "`2` -> `3`"
+        }
+      ],
+      "evidence_truncated": 0,
+      "summary": "Changed method `PriceEngine.compute`"
+    },
+    {
+      "id": "8f71df555ad97af6",
+      "file_path": "src/tax.ts",
+      "old_file_path": null,
+      "symbol": "calculateTax",
+      "old_symbol": null,
+      "role": "function_def",
+      "action": "updated",
+      "category": "behavioral",
+      "is_exported": true,
+      "old_span": {
+        "start": 1,
+        "end": 3
+      },
+      "new_span": {
+        "start": 1,
+        "end": 3
+      },
+      "evidence": [
+        {
+          "kind": "literal_changed",
+          "category": "behavioral",
+          "old_line": 2,
+          "new_line": 2,
+          "detail": "`0.18` -> `0.2`"
+        }
+      ],
+      "evidence_truncated": 0,
+      "summary": "Changed function `calculateTax`"
+    }
+  ],
+  "blast_radius": [
+    {
+      "change_id": "a51a713c5324d292",
+      "changed_symbol": {
+        "file_path": "src/engine.ts",
+        "qualified_name": "PriceEngine.compute"
+      },
+      "entry_point": null,
+      "definite": [],
+      "possible": [
+        {
+          "symbol": {
+            "file_path": "src/dashboard.ts",
+            "qualified_name": "renderTotal"
+          },
+          "line": 1,
+          "hop_distance": 1,
+          "confidence": "heuristic",
+          "entry_point": null,
+          "is_test_file": false,
+          "call_chain": [
+            "renderTotal",
+            "PriceEngine.compute"
+          ]
+        }
+      ],
+      "dangling_references": []
+    },
+    {
+      "change_id": "8f71df555ad97af6",
+      "changed_symbol": {
+        "file_path": "src/tax.ts",
+        "qualified_name": "calculateTax"
+      },
+      "entry_point": "public_package_export",
+      "definite": [
+        {
+          "symbol": {
+            "file_path": "src/promo.ts",
+            "qualified_name": "applyPromo"
+          },
+          "line": 3,
+          "hop_distance": 1,
+          "confidence": "exact",
+          "entry_point": "public_package_export",
+          "is_test_file": false,
+          "call_chain": [
+            "applyPromo",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "src/report.ts",
+            "qualified_name": "taxReport"
+          },
+          "line": 3,
+          "hop_distance": 1,
+          "confidence": "same_module",
+          "entry_point": null,
+          "is_test_file": false,
+          "call_chain": [
+            "taxReport",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "src/ui/TaxBadge.tsx",
+            "qualified_name": "TaxBadge"
+          },
+          "line": 3,
+          "hop_distance": 1,
+          "confidence": "exact",
+          "entry_point": null,
+          "is_test_file": false,
+          "call_chain": [
+            "TaxBadge",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "tests/tax.test.ts",
+            "qualified_name": "<module>"
+          },
+          "line": 1,
+          "hop_distance": 1,
+          "confidence": "exact",
+          "entry_point": null,
+          "is_test_file": true,
+          "call_chain": [
+            "<module>",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "src/alias.ts",
+            "qualified_name": "promoPreview"
+          },
+          "line": 3,
+          "hop_distance": 2,
+          "confidence": "exact",
+          "entry_point": null,
+          "is_test_file": false,
+          "call_chain": [
+            "promoPreview",
+            "applyPromo",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "src/checkout.ts",
+            "qualified_name": "checkoutHandler"
+          },
+          "line": 6,
+          "hop_distance": 2,
+          "confidence": "exact",
+          "entry_point": "http_route",
+          "is_test_file": false,
+          "call_chain": [
+            "checkoutHandler",
+            "applyPromo",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "src/ui/Cart.tsx",
+            "qualified_name": "Cart"
+          },
+          "line": 3,
+          "hop_distance": 2,
+          "confidence": "exact",
+          "entry_point": null,
+          "is_test_file": false,
+          "call_chain": [
+            "Cart",
+            "TaxBadge",
+            "calculateTax"
+          ]
+        },
+        {
+          "symbol": {
+            "file_path": "src/checkout.ts",
+            "qualified_name": "<module>"
+          },
+          "line": 1,
+          "hop_distance": 3,
+          "confidence": "exact",
+          "entry_point": null,
+          "is_test_file": false,
+          "call_chain": [
+            "<module>",
+            "checkoutHandler",
+            "applyPromo",
+            "calculateTax"
+          ]
+        }
+      ],
+      "possible": [],
+      "dangling_references": []
+    }
+  ],
+  "dangling": [],
+  "risk": {
+    "score": 68,
+    "band": "medium",
+    "breakdown": [
+      {
+        "kind": "behavioral_change",
+        "count": 2,
+        "points": 16
+      },
+      {
+        "kind": "direct_caller",
+        "count": 3,
+        "points": 12
+      },
+      {
+        "kind": "indirect_caller",
+        "count": 4,
+        "points": 8
+      },
+      {
+        "kind": "possible_direct_caller",
+        "count": 1,
+        "points": 2
+      },
+      {
+        "kind": "entry_point",
+        "count": 3,
+        "points": 30
+      }
+    ]
+  },
+  "non_ast_files": [],
+  "warnings": []
+}

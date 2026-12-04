@@ -1,0 +1,35 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: "repo.analyze(&[], 0)"
+---
+Blastree 0.1.0: main (94d3194e8ab7) -> HEAD (1d1eaf04f62d)
+Risk 68/100 (Medium risk); 0 of 4 changed lines (0%) are cosmetic or structural
+2 files changed, 2 analyzed on the AST, +2 -2 lines; changes: 0 breaking, 2 behavioral, 0 structural, 0 cosmetic
+
+Behavioral changes (2)
+  src/engine.ts:2-4  Changed method `PriceEngine.compute`
+    - literal_changed (L3): `2` -> `3`
+  src/tax.ts:1-3  Changed function `calculateTax`
+    - literal_changed (L2): `0.18` -> `0.2`
+
+Blast radius
+  src/engine.ts::PriceEngine.compute  Affects 0 definite and 1 possible caller, e.g. renderTotal <- PriceEngine.compute.
+    hop 1  renderTotal  src/dashboard.ts:1  [heuristic]
+  src/tax.ts::calculateTax  Affects 8 definite and 0 possible callers, e.g. checkoutHandler <- applyPromo <- calculateTax.
+    entry points: calculateTax (public API), applyPromo (public API), checkoutHandler (HTTP route)
+    tests: 1
+    hop 1  applyPromo  src/promo.ts:3  [exact]
+    hop 1  taxReport  src/report.ts:3  [same_module]
+    hop 1  TaxBadge  src/ui/TaxBadge.tsx:3  [exact]
+    hop 1  <module>  tests/tax.test.ts:1  [exact] test
+    hop 2  promoPreview  src/alias.ts:3  [exact]
+    hop 2  checkoutHandler  src/checkout.ts:6  [exact]
+    hop 2  Cart  src/ui/Cart.tsx:3  [exact]
+    hop 3  <module>  src/checkout.ts:1  [exact]
+
+Risk score
+  behavioral_change          x2   +16
+  direct_caller              x3   +12
+  indirect_caller            x4   +8
+  possible_direct_caller     x1   +2
+  entry_point                x3   +30

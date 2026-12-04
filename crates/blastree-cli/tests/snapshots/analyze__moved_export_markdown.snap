@@ -1,0 +1,43 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: markdown
+---
+<!-- blastree:report -->
+## Blastree: 33/100 — Medium risk
+
+`main (09378e18609c)` → `HEAD (4fce2d395453)` · 3 files files changed, 3 analyzed on the AST · +4 −5 lines
+
+- **Noise:** 9 of 9 changed lines (100%) are cosmetic or structural.
+- **Changes:** 1 breaking, 0 behavioral, 1 structural, 0 cosmetic.
+
+### Review first
+
+| Category | Change | Location | Callers |
+| :--- | :--- | :--- | :--- |
+| breaking | Moved function `slugify`: src/utils.ts -> src/strings.ts | `src/strings.ts:1-3` | 2 definite, 0 possible |
+
+### Blast radius
+
+| Changed symbol | Definite | Possible | Entry points | Tests | Example chain |
+| :--- | ---: | ---: | :--- | ---: | :--- |
+| `src/strings.ts::slugify` | 2 | 0 | — | 0 | `homeUrl ← slugify` |
+
+### Dangling references
+
+- `src/pages/post.ts:1` still uses `slugify` from `src/utils.ts`
+- `src/pages/post.ts:4` still uses `slugify` from `src/utils.ts`
+
+<details><summary>Risk score breakdown</summary>
+
+| Term | Count | Points |
+| :--- | ---: | ---: |
+| breaking_change | 1 | +25 |
+| direct_caller | 2 | +8 |
+
+</details>
+
+<details><summary>Structural changes (1)</summary>
+
+- `src/pages/home.ts:1` Changed module-level code
+
+</details>

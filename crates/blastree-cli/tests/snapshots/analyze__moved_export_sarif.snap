@@ -1,0 +1,161 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: sarif
+---
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Blastree",
+          "version": "0.1.0",
+          "semanticVersion": "0.1.0",
+          "rules": [
+            {
+              "id": "BLAST001",
+              "name": "breaking-api",
+              "shortDescription": {
+                "text": "Breaking API change"
+              },
+              "fullDescription": {
+                "text": "An exported symbol was removed, renamed, unexported or changed incompatibly."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "BLAST002",
+              "name": "dangling-reference",
+              "shortDescription": {
+                "text": "Dangling reference"
+              },
+              "fullDescription": {
+                "text": "This reference still uses a symbol that the change removed, renamed, moved or unexported."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "BLAST003",
+              "name": "high-impact-behavior",
+              "shortDescription": {
+                "text": "High-impact behavior change"
+              },
+              "fullDescription": {
+                "text": "Behavior changed in a symbol with three or more definite callers or that reaches an entry point."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "BLAST004",
+              "name": "behavior-change",
+              "shortDescription": {
+                "text": "Behavior change"
+              },
+              "fullDescription": {
+                "text": "Behavior changed: a condition, call, literal, operator or statement."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "BLAST002",
+          "ruleIndex": 1,
+          "level": "error",
+          "message": {
+            "text": "`slugify` is still used here, but `src/utils.ts` no longer provides it."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/pages/post.ts",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "endLine": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "837737daa7eb82c4:src/pages/post.ts:0"
+          },
+          "properties": {
+            "symbol": "slugify"
+          }
+        },
+        {
+          "ruleId": "BLAST002",
+          "ruleIndex": 1,
+          "level": "error",
+          "message": {
+            "text": "`slugify` is still used here, but `src/utils.ts` no longer provides it."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/pages/post.ts",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 4,
+                  "endLine": 4
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "837737daa7eb82c4:src/pages/post.ts:1"
+          },
+          "properties": {
+            "symbol": "slugify"
+          }
+        },
+        {
+          "ruleId": "BLAST001",
+          "ruleIndex": 0,
+          "level": "error",
+          "message": {
+            "text": "Moved function `slugify`: src/utils.ts -> src/strings.ts: `slugify` is still referenced from src/pages/post.ts:1, src/pages/post.ts:4. Affects 2 definite and 0 possible callers, e.g. homeUrl <- slugify."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/strings.ts",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "endLine": 3
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "837737daa7eb82c4"
+          },
+          "properties": {
+            "category": "breaking_api",
+            "action": "cross_file_moved",
+            "symbol": "slugify"
+          }
+        }
+      ]
+    }
+  ]
+}

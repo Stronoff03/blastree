@@ -84,9 +84,11 @@ pub fn analyze(
                     .is_some_and(|imported| keys.iter().any(|k| imported.contains(k)))
             });
         seeds_tested += u32::from(tested);
+        let mut own_entry_point = None;
         for &s in &starts {
-            if graph.nodes[s].entry_point.is_some() {
+            if let Some(kind) = graph.nodes[s].entry_point {
                 entry_points.insert(graph.nodes[s].key.clone());
+                own_entry_point = own_entry_point.or(Some(kind));
             }
         }
         for item in &items {
@@ -117,6 +119,7 @@ pub fn analyze(
         blast_radius.push(BlastRadius {
             change_id: change.id.clone(),
             changed_symbol,
+            entry_point: own_entry_point,
             definite,
             possible,
             dangling_references: dangling,

@@ -13,15 +13,20 @@ publish = false
 [workspace.dependencies]
 blastree-ast = { path = "crates/blastree-ast" }
 blastree-diff = { path = "crates/blastree-diff" }
+blastree-git = { path = "crates/blastree-git" }
+blastree-graph = { path = "crates/blastree-graph" }
+blastree-report = { path = "crates/blastree-report" }
 
 blake3 = "1.8"
 clap = { version = "4", features = ["derive"] }
 globset = "0.4"
 insta = "1"
+jsonschema = { version = "0.64", default-features = false }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 similar = "2"
+toml = "1"
 tree-sitter = "0.27"
 tree-sitter-javascript = "0.25"
 tree-sitter-python = "0.25"

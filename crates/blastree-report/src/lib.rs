@@ -10,3 +10,21 @@
 //!
 //! Rendering is plain `std::fmt` so output is deterministic and snapshot friendly.
 //! This crate never touches the file system, the network or the environment.
+
+mod findings;
+mod json;
+mod markdown;
+mod model;
+mod sarif;
+mod terminal;
+mod text;
+
+pub use findings::{Finding, Rule, Severity, example_chain, findings, impact_sentence};
+pub use json::render_json;
+pub use markdown::{MARKER, render_markdown};
+pub use model::{
+    AnalysisReport, CategoryCounts, NonAstFile, ReportOptions, RevisionInfo, SCHEMA_VERSION, Stats,
+    Warning,
+};
+pub use sarif::render_sarif;
+pub use terminal::render_terminal;

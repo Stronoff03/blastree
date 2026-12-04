@@ -1,0 +1,17 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: "String::from_utf8(output.stdout).unwrap()"
+---
+Blastree 0.1.0: base/access.ts -> head/access.ts
+Risk 16/100 (Low risk); 0 of 4 changed lines (0%) are cosmetic or structural
+1 file changed, 1 analyzed on the AST, +2 -2 lines; changes: 0 breaking, 2 behavioral, 0 structural, 0 cosmetic
+
+Behavioral changes (2)
+  head/access.ts:1-6  Changed function `canEdit`
+    - condition_changed (L2): added `!user.isAdmin`
+  head/access.ts:8-10  Changed function `isExpired`
+    - operator_changed (L9): `>` -> `>=`
+    - literal_changed (L9): `3600` -> `7200`
+
+Risk score
+  behavioral_change          x2   +16

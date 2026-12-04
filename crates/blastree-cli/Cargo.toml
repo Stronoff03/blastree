@@ -10,7 +10,21 @@ name = "blastree"
 path = "src/main.rs"
 
 [dependencies]
+blastree-ast.workspace = true
+blastree-diff.workspace = true
+blastree-git.workspace = true
+blastree-graph.workspace = true
+blastree-report.workspace = true
 clap.workspace = true
+rayon.workspace = true
+serde.workspace = true
+similar.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+jsonschema.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

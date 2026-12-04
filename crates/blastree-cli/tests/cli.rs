@@ -22,13 +22,33 @@ fn version_flag_prints_name_and_version() {
 }
 
 #[test]
-fn analyze_is_not_implemented_yet_and_exits_with_2() {
-    let output = blastree(&["analyze"]);
+fn analyze_outside_a_repository_exits_with_2() {
+    let dir = std::env::temp_dir().join(format!("blastree-no-repo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_blastree"))
+        .args(["analyze", "--repo"])
+        .arg(&dir)
+        .env("GIT_CEILING_DIRECTORIES", std::env::temp_dir())
+        .output()
+        .expect("failed to run the blastree binary");
+    let _ = std::fs::remove_dir_all(&dir);
 
     assert_eq!(output.status.code(), Some(2));
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("not implemented yet"),
+        stderr.starts_with("blastree: error:"),
+        "unexpected stderr: {stderr}"
+    );
+}
+
+#[test]
+fn diff_of_a_missing_file_exits_with_2() {
+    let output = blastree(&["diff", "no/such/old.ts", "no/such/new.ts"]);
+
+    assert_eq!(output.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("cannot read"),
         "unexpected stderr: {stderr}"
     );
 }

@@ -1,0 +1,135 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: sarif
+---
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Blastree",
+          "version": "0.1.0",
+          "semanticVersion": "0.1.0",
+          "rules": [
+            {
+              "id": "BLAST001",
+              "name": "breaking-api",
+              "shortDescription": {
+                "text": "Breaking API change"
+              },
+              "fullDescription": {
+                "text": "An exported symbol was removed, renamed, unexported or changed incompatibly."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "BLAST002",
+              "name": "dangling-reference",
+              "shortDescription": {
+                "text": "Dangling reference"
+              },
+              "fullDescription": {
+                "text": "This reference still uses a symbol that the change removed, renamed, moved or unexported."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "BLAST003",
+              "name": "high-impact-behavior",
+              "shortDescription": {
+                "text": "High-impact behavior change"
+              },
+              "fullDescription": {
+                "text": "Behavior changed in a symbol with three or more definite callers or that reaches an entry point."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "BLAST004",
+              "name": "behavior-change",
+              "shortDescription": {
+                "text": "Behavior change"
+              },
+              "fullDescription": {
+                "text": "Behavior changed: a condition, call, literal, operator or statement."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "BLAST003",
+          "ruleIndex": 2,
+          "level": "warning",
+          "message": {
+            "text": "Changed function `calculateTax`. Affects 8 definite and 0 possible callers, e.g. checkoutHandler <- applyPromo <- calculateTax."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/tax.ts",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 2,
+                  "endLine": 2
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "8f71df555ad97af6"
+          },
+          "properties": {
+            "category": "behavioral",
+            "action": "updated",
+            "symbol": "calculateTax"
+          }
+        },
+        {
+          "ruleId": "BLAST004",
+          "ruleIndex": 3,
+          "level": "note",
+          "message": {
+            "text": "Changed method `PriceEngine.compute`. Affects 0 definite and 1 possible caller, e.g. renderTotal <- PriceEngine.compute."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "src/engine.ts",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 3,
+                  "endLine": 3
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "a51a713c5324d292"
+          },
+          "properties": {
+            "category": "behavioral",
+            "action": "updated",
+            "symbol": "PriceEngine.compute"
+          }
+        }
+      ]
+    }
+  ]
+}

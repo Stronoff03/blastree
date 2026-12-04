@@ -1,0 +1,44 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: markdown
+---
+<!-- blastree:report -->
+## Blastree: 68/100 — Medium risk
+
+`main (94d3194e8ab7)` → `HEAD (1d1eaf04f62d)` · 2 files files changed, 2 analyzed on the AST · +2 −2 lines
+
+- **Noise:** 0 of 4 changed lines (0%) are cosmetic or structural.
+- **Changes:** 0 breaking, 2 behavioral, 0 structural, 0 cosmetic.
+
+### Review first
+
+| Category | Change | Location | Callers |
+| :--- | :--- | :--- | :--- |
+| behavioral | Changed function `calculateTax` | `src/tax.ts:1-3` | 8 definite, 0 possible |
+| behavioral | Changed method `PriceEngine.compute` | `src/engine.ts:2-4` | 0 definite, 1 possible |
+
+### Blast radius
+
+| Changed symbol | Definite | Possible | Entry points | Tests | Example chain |
+| :--- | ---: | ---: | :--- | ---: | :--- |
+| `src/engine.ts::PriceEngine.compute` | 0 | 1 | — | 0 | `renderTotal ← PriceEngine.compute` |
+| `src/tax.ts::calculateTax` | 8 | 0 | `calculateTax` (public API), `applyPromo` (public API), `checkoutHandler` (HTTP route) | 1 | `checkoutHandler ← applyPromo ← calculateTax` |
+
+<details><summary>Risk score breakdown</summary>
+
+| Term | Count | Points |
+| :--- | ---: | ---: |
+| behavioral_change | 2 | +16 |
+| direct_caller | 3 | +12 |
+| indirect_caller | 4 | +8 |
+| possible_direct_caller | 1 | +2 |
+| entry_point | 3 | +30 |
+
+</details>
+
+<details><summary>Possible callers (1)</summary>
+
+- `src/engine.ts::PriceEngine.compute`
+  - `src/dashboard.ts:1` `renderTotal` (hop 1): `renderTotal ← PriceEngine.compute`
+
+</details>

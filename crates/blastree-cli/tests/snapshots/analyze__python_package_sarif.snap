@@ -1,0 +1,161 @@
+---
+source: crates/blastree-cli/tests/analyze.rs
+expression: sarif
+---
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Blastree",
+          "version": "0.1.0",
+          "semanticVersion": "0.1.0",
+          "rules": [
+            {
+              "id": "BLAST001",
+              "name": "breaking-api",
+              "shortDescription": {
+                "text": "Breaking API change"
+              },
+              "fullDescription": {
+                "text": "An exported symbol was removed, renamed, unexported or changed incompatibly."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "BLAST002",
+              "name": "dangling-reference",
+              "shortDescription": {
+                "text": "Dangling reference"
+              },
+              "fullDescription": {
+                "text": "This reference still uses a symbol that the change removed, renamed, moved or unexported."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              }
+            },
+            {
+              "id": "BLAST003",
+              "name": "high-impact-behavior",
+              "shortDescription": {
+                "text": "High-impact behavior change"
+              },
+              "fullDescription": {
+                "text": "Behavior changed in a symbol with three or more definite callers or that reaches an entry point."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              }
+            },
+            {
+              "id": "BLAST004",
+              "name": "behavior-change",
+              "shortDescription": {
+                "text": "Behavior change"
+              },
+              "fullDescription": {
+                "text": "Behavior changed: a condition, call, literal, operator or statement."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "BLAST002",
+          "ruleIndex": 1,
+          "level": "error",
+          "message": {
+            "text": "`_legacy_rate` is still used here, but `app/pricing.py` no longer provides it."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app/report.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 1,
+                  "endLine": 1
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "deb6a113353fb1da:app/report.py:0"
+          },
+          "properties": {
+            "symbol": "_legacy_rate"
+          }
+        },
+        {
+          "ruleId": "BLAST002",
+          "ruleIndex": 1,
+          "level": "error",
+          "message": {
+            "text": "`_legacy_rate` is still used here, but `app/pricing.py` no longer provides it."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app/report.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 5,
+                  "endLine": 5
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "deb6a113353fb1da:app/report.py:1"
+          },
+          "properties": {
+            "symbol": "_legacy_rate"
+          }
+        },
+        {
+          "ruleId": "BLAST003",
+          "ruleIndex": 2,
+          "level": "warning",
+          "message": {
+            "text": "Changed function `rate`. Affects 3 definite and 2 possible callers, e.g. get_total <- Checkout.price <- total <- rate."
+          },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": {
+                  "uri": "app/pricing.py",
+                  "uriBaseId": "%SRCROOT%"
+                },
+                "region": {
+                  "startLine": 2,
+                  "endLine": 2
+                }
+              }
+            }
+          ],
+          "partialFingerprints": {
+            "blastree/v1": "2eaf725b5b03a6c8"
+          },
+          "properties": {
+            "category": "behavioral",
+            "action": "updated",
+            "symbol": "rate"
+          }
+        }
+      ]
+    }
+  ]
+}
