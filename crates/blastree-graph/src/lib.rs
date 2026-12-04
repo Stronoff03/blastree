@@ -1,6 +1,6 @@
 //! Call graph and blast radius for Blastree.
 //!
-//! Responsibilities (see `docs/SPEC.tr.md` §5.6 and §7):
+//! Responsibilities (see `docs/SPEC.md` §5.6 and §7):
 //!
 //! - module resolution for TypeScript/JavaScript and Python,
 //! - building the `EdgeConfidence`-labelled call graph,

@@ -1,33 +1,43 @@
 # Blastree
 
-AST tabanlı semantik diff ve etki alanı (blast radius) motoru. Pull request'leri satır satır değil, derleyicinin gördüğü sözdizimi ağacı üzerinden karşılaştırır; biçim ve taşıma gürültüsünü ayıklar, gerçek mantık değişikliklerini sınıflandırır ve her değişikliğin projede hangi çağırıcıları, giriş noktalarını ve testleri etkilediğini deterministik olarak hesaplar.
+An AST-based semantic diff and blast radius engine. It compares pull requests not line by line but on the syntax tree the compiler sees: it filters out formatting and move noise, classifies the real logic changes, and computes deterministically which callers, entry points and tests in the project each change affects.
 
-> **Durum:** Faz 6 — parse ve kanonik IR (`blastree-ast`), semantik diff (`blastree-diff`), çağrı grafiği ve risk skoru (`blastree-graph`), git okuma (`blastree-git`), terminal/JSON/Markdown/SARIF raporları (`blastree-report`), `analyze` / `diff` / `github` komutları, GitHub Action (`action.yml`) ve kişisel kullanımlık tarayıcı eklentisi (`extension/`) tamam. Action ve release, özel bir test reposunda canlı olarak denendi.
+> **Status:** Phase 6. Done:
+> - parsing and the canonical IR (`blastree-ast`)
+> - the semantic diff (`blastree-diff`)
+> - the call graph and risk score (`blastree-graph`)
+> - reading from git (`blastree-git`)
+> - terminal, JSON, Markdown and SARIF reports (`blastree-report`)
+> - the `analyze`, `diff` and `github` commands
+> - the GitHub Action (`action.yml`)
+> - a browser extension for personal use (`extension/`)
 >
-> Tam şartname: [docs/SPEC.tr.md](docs/SPEC.tr.md)
+> The Action and the release were tried live on a private test repository.
+>
+> Full specification: [docs/SPEC.md](docs/SPEC.md) (Turkish copy: [docs/SPEC.tr.md](docs/SPEC.tr.md))
 
-## Crate yapısı
+## Crates
 
-| Crate | Görev |
+| Crate | Role |
 | :--- | :--- |
-| `blastree-ast` | Parse, kanonik IR, eşdeğer yazım normalizasyonu, Merkle hash |
-| `blastree-diff` | Ağaç eşleme, aksiyonlar, sembol seviyesine toplama, sınıflandırma |
-| `blastree-graph` | Çağrı grafiği, etki alanı (blast radius), risk skoru |
-| `blastree-git` | git CLI üzerinden revizyon ve dosya okuma |
-| `blastree-report` | Terminal, JSON, Markdown, SARIF ve GitHub annotation çıktıları |
-| `blastree-engine` | Bellek içi dosyalardan rapora analiz akışı (CLI ve WASM ortak) |
-| `blastree-cli` | `blastree` komut satırı aracı |
-| `blastree-wasm` | Tarayıcı eklentisi için WebAssembly arayüzü |
+| `blastree-ast` | Parsing, canonical IR, normalization of equivalent spellings, Merkle hash |
+| `blastree-diff` | Tree matching, actions, aggregation to the symbol level, classification |
+| `blastree-graph` | Call graph, blast radius, risk score |
+| `blastree-git` | Reading revisions and files through the git CLI |
+| `blastree-report` | Terminal, JSON, Markdown, SARIF and GitHub annotation output |
+| `blastree-engine` | The analysis pipeline from in-memory files to a report (shared by the CLI and WASM) |
+| `blastree-cli` | The `blastree` command-line tool |
+| `blastree-wasm` | WebAssembly bindings for the browser extension |
 
-## Geliştirme
+## Development
 
-Gereksinimler:
+Requirements:
 
-- Rust stable (sürüm `rust-toolchain.toml` ile seçilir; `rustup` yeterli)
+- Rust stable (the version is picked by `rust-toolchain.toml`; `rustup` is enough)
 - git
-- Faz 1'den itibaren bir C derleyicisi (tree-sitter gramerleri için): Windows'ta Visual Studio C++ Build Tools, Linux'ta `gcc` veya `clang`
+- A C compiler for the tree-sitter grammars: Visual Studio C++ Build Tools on Windows, `gcc` or `clang` on Linux
 
-Komutlar:
+Commands:
 
 ```sh
 cargo build --workspace
@@ -37,20 +47,20 @@ cargo fmt --all
 cargo run -p blastree-cli -- --version
 ```
 
-Kullanım:
+Usage:
 
 ```sh
-# Geçerli dalı main ile karşılaştır (merge-base'ten itibaren)
+# Compare the current branch with main (from the merge base)
 blastree analyze --base main
-# Commit'lenmemiş değişiklikler, Markdown özet
+# Uncommitted changes, as a Markdown summary
 blastree analyze --working-tree --format markdown
-# SARIF ve JSON dosyaları; kırıcı API değişikliğinde çıkış kodu 1
+# SARIF and JSON files; exit code 1 on a breaking API change
 blastree analyze --base main --out-sarif blastree.sarif --out-json blastree.json --fail-on-breaking
-# İki dosyayı doğrudan karşılaştır
+# Compare two files directly
 blastree diff old/pricing.ts new/pricing.ts
 ```
 
-Ayarlar repo kökündeki `.blastree.toml` dosyasından okunur (bkz. şartname §9.3).
+Settings are read from `.blastree.toml` at the repository root (see SPEC §9.3).
 
 ## GitHub Action
 
@@ -69,37 +79,49 @@ jobs:
     steps:
       - uses: actions/checkout@v5
         with:
-          fetch-depth: 0   # merge-base için tüm geçmiş gerekir
+          fetch-depth: 0   # merge-base needs the full history
       - uses: <owner>/blastree@v0.1.0
         with:
           fail-on-breaking: "true"
 ```
 
-Action PR'a tek bir yorum yazar (sonraki push'larda aynı yorumu günceller), satır içi annotation'lı bir `Blastree` check run'ı oluşturur ve raporu job summary'ye ekler. Fork'tan gelen PR'larda token salt okunur olduğu için rapor job summary'de, bulgular adım annotation'ları olarak görünür. Girdiler ve çıktılar için bkz. [action.yml](action.yml) ve şartname §10.
+The Action:
 
-## Tarayıcı eklentisi (kişisel kullanım)
+- writes a single comment on the pull request and updates that same comment on later pushes;
+- creates a `Blastree` check run with inline annotations;
+- adds the report to the job summary.
 
-`extension/` klasöründeki Chrome eklentisi, açık olan GitHub pull request'inin semantik diff'ini yan panelde gösterir. Analiz tarayıcıda, WebAssembly'ye derlenmiş aynı Rust motoruyla yapılır.
+On pull requests from forks the token is read-only, so the report appears in the job summary and the findings appear as step annotations. For inputs and outputs see [action.yml](action.yml) and SPEC §10.
 
-- GitHub sayfasına dokunmaz.
-- Yalnızca `api.github.com`'a istek atar. İstekleri sen **Analyze**'a bastığında, tek tek ve kota sınırları içinde gönderir.
-- Etki alanı (blast radius) hesaplamaz; bunun için Action kullanılır.
+## Browser extension (personal use)
 
-Kurallara uyum ayrıntıları şartnamenin §10.8 bölümünde.
+The Chrome extension in `extension/` shows the semantic diff of the open GitHub pull request in the side panel. The analysis runs in the browser, with the same Rust engine compiled to WebAssembly.
 
-Derleme (bir kez; clang/LLVM ve `cargo install wasm-bindgen-cli --version <Cargo.lock'taki sürüm>` gerekir):
+- It does not touch the GitHub page.
+- It sends requests only to `api.github.com`. It sends them only when you press **Analyze**, one at a time and within the rate limits.
+- It does not compute the blast radius; use the Action for that.
+
+The compliance details are in SPEC §10.8.
+
+Building it, once (needs clang/LLVM and `cargo install wasm-bindgen-cli --version <the version in Cargo.lock>`):
 
 ```sh
 rustup target add wasm32-unknown-unknown
 node scripts/build-extension.mjs
 ```
 
-Kurulum: Chrome'da `chrome://extensions` → **Geliştirici modu** → **Paketlenmemiş öğe yükle** → `extension` klasörü. Ardından bir PR sayfasındayken araç çubuğundaki Blastree simgesine tıklayıp **Analyze**'a bas.
+Installing it:
 
-Özel repolar için ayarlar sayfasına, yalnızca ilgili repolara erişen, salt okunur (*Contents* ve *Pull requests: Read-only*) ve süresi dolan bir fine-grained token girebilirsin.
+1. In Chrome, open `chrome://extensions`.
+2. Turn on **Developer mode**.
+3. Click **Load unpacked** and choose the `extension` folder.
 
-Testler: `cd extension && npm test`.
+Then, on a pull request page, click the Blastree icon in the toolbar and press **Analyze**.
 
-## Lisans
+For private repositories you can enter a fine-grained token on the options page. Give it access only to the repositories you need, read-only (*Contents* and *Pull requests: Read-only*), with an expiry date.
 
-Henüz belirlenmedi.
+Tests: `cd extension && npm test`.
+
+## License
+
+Not chosen yet.

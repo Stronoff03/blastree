@@ -4,7 +4,7 @@
 
 ## 0. Doküman Hakkında
 
-Bu doküman, ilk taslak şartnamenin (`semantic_diff_engine_spec.md`) gözden geçirilmiş, hataları düzeltilmiş ve eksikleri tamamlanmış halidir. Proje sonunda İngilizce `docs/SPEC.md` olarak çevrilecek; bu dosya Türkçe kopya olarak kalacaktır.
+Bu doküman, ilk taslak şartnamenin (`semantic_diff_engine_spec.md`) gözden geçirilmiş, hataları düzeltilmiş ve eksikleri tamamlanmış halidir. İngilizce ana metin [`SPEC.md`](SPEC.md)'dir; bu dosya Türkçe kopyadır ve bölüm numaraları ikisinde de aynıdır.
 
 - Rust tipleri, trait'ler, CLI bayrakları ve JSON alan adları İngilizcedir (koddur, çevrilmez).
 - "MUST / SHOULD" yerine Türkçe karşılıklar kullanılır: **zorunlu**, **önerilir**, **opsiyonel**.
@@ -144,7 +144,7 @@ blastree/
 
 ### 4.3. Mimari Kurallar (zorunlu)
 
-1. `blastree-ast`, `blastree-diff`, `blastree-graph` ve `blastree-report` **asla** dosya sistemine (`std::fs`), ağa veya ortam değişkenlerine erişmez; tüm girdileri bellek içi (`&str` / `&[u8]` / yapılandırma struct'ları) alır. Dosya taraması ve `.gitignore` işleme `blastree-git`'in işidir.
+1. `blastree-ast`, `blastree-diff`, `blastree-graph`, `blastree-report` ve `blastree-engine` **asla** dosya sistemine (`std::fs`), ağa veya ortam değişkenlerine erişmez; tüm girdileri bellek içi (`&str` / `&[u8]` / yapılandırma struct'ları) alır. Dosya taraması ve `.gitignore` işleme `blastree-git`'in işidir.
 2. `blastree-graph` ve `blastree-engine` içindeki `rayon` paralelliği `parallel` özelliği arkasındadır. Workspace bağımlılıkları bu crate'leri varsayılan özellikler olmadan listeler; CLI `parallel`'i açar, WASM derlemesi kapalı tutar.
 3. Bağımlılık yönü döngüsüzdür: `ast ← diff ← graph ← report ← engine ← cli, wasm` ve `git ← cli`.
 4. Her crate kendi seçenek struct'ını tanımlar (`DiffOptions`, `GraphOptions`, `ReportOptions`); `.blastree.toml` yalnızca `blastree-cli`'de okunur ve bu struct'lara eşlenir.
@@ -1390,7 +1390,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
   - **CI:** CI'daki `extension` işi WASM'ı Ubuntu'da derler ve testleri çalıştırır.
 
 ### Son Adım — İngilizce'ye Geçiş
-- Bu doküman İngilizce `docs/SPEC.md` olarak çevrilir (`SPEC.tr.md` Türkçe kopya olarak kalır); README ve diğer dokümanlar çevrilir.
+- Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
 
 ---
 

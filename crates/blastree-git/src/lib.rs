@@ -1,6 +1,6 @@
 //! Git ingestion for Blastree.
 //!
-//! Responsibilities (see `docs/SPEC.tr.md` §3, §6.1 and §9.1):
+//! Responsibilities (see `docs/SPEC.md` §3, §6.1 and §9.1):
 //!
 //! - computing the merge-base of the base and head revisions,
 //! - listing changed files with rename detection,

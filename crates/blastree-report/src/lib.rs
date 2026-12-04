@@ -1,6 +1,6 @@
 //! Report rendering for Blastree.
 //!
-//! Responsibilities (see `docs/SPEC.tr.md` §5.7 and §10.4–10.7):
+//! Responsibilities (see `docs/SPEC.md` §5.7 and §10.4–10.7):
 //!
 //! - the terminal table,
 //! - JSON output (`schema_version: 1`),

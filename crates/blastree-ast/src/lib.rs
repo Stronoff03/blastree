@@ -1,6 +1,6 @@
 //! Parsing and canonical IR for Blastree.
 //!
-//! Responsibilities (see `docs/SPEC.tr.md` §4.2, §5.1–5.4 and §6.1–6.3):
+//! Responsibilities (see `docs/SPEC.md` §4.2, §5.1–5.4 and §6.1–6.3):
 //!
 //! - file policy and language selection ([`classify_file`]),
 //! - building the canonical IR ([`AstArena`]) from tree-sitter trees,

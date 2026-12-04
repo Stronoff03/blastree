@@ -22,7 +22,7 @@ pub use blastree_engine::{Settings, analyze_files};
 pub use config::Config;
 pub use pipeline::analyze_snapshot;
 
-/// Process exit status, as defined in `docs/SPEC.tr.md` §9.2.
+/// Process exit status, as defined in `docs/SPEC.md` §9.2.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExitStatus {
     /// The analysis succeeded and no enabled gate was triggered.
