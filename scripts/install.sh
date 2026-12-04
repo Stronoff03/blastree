@@ -33,7 +33,9 @@ case "${RUNNER_OS}-${RUNNER_ARCH}" in
   *) fail "no release binary for ${RUNNER_OS}/${RUNNER_ARCH}" ;;
 esac
 
-repository="${BLASTREE_ACTION_REPOSITORY:-}"
+# `github.action_repository` is empty when the action is used as `uses: ./`;
+# it then comes from the repository being checked.
+repository="${BLASTREE_ACTION_REPOSITORY:-${GITHUB_REPOSITORY:-}}"
 [[ -n "$repository" ]] || fail "cannot tell which repository the action comes from; set the 'binary' input"
 
 if [[ -n "${BLASTREE_RELEASE_URL:-}" ]]; then
