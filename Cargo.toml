@@ -22,6 +22,7 @@ blastree-report = { path = "crates/blastree-report" }
 
 blake3 = "1.8"
 clap = { version = "4", features = ["derive"] }
+criterion = { version = "0.8", default-features = false, features = ["cargo_bench_support"] }
 globset = "0.4"
 insta = "1"
 jsonschema = { version = "0.64", default-features = false }

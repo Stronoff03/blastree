@@ -1360,6 +1360,9 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - İlk çalıştırma sıradan PR'larda 8 `BreakingApi` bulgusu verdi, hepsi yanlış pozitifti: iç modüllerin export'ları. Bundan paket API'si kuralı doğdu (§6.7).
    - Son çalıştırma: 16 PR'da 5 bulgu, hepsi doğru (%0 yanlış pozitif); kasıtlı kırıcı değişikliklerin hepsi yakalanıyor.
 7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
+   - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) repoları bellekte üretir: ¾ TypeScript, ¼ Python; her dosya önceki üç modülden import eder, sekiz fonksiyon ve bir sınıf içerir. Dosyaların %5'i değişir (bir operatör ve eklenen bir deyim). git hariç `blastree analyze` akışının tamamı çalışır: değişmeyen dosyaların parse'ı, ardından parse, diff, çağrı grafiği, etki alanı ve risk.
+   - İlk ölçüm (Intel i7-11800H, Windows): 500 dosya 16 iş parçacığıyla 130 ms, 4 iş parçacığıyla 0,31 sn (`RAYON_NUM_THREADS=4`, runner'ın 4 vCPU'suna yakın); 100 dosya 31 ms / 56 ms.
+   - Karşılaştırma için gerçek PR'lar, git dahil uçtan uca: 0,5–0,7 sn (ky, 97 kaynak dosya; axios, 284; httpx, 60).
 
 ---
 

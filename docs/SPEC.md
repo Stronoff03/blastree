@@ -1391,6 +1391,9 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
    - The first run gave 8 `BreakingApi` findings on the ordinary pull requests, all false positives: exports of internal modules. That led to the package API rule (§6.7).
    - Final run: 5 findings over the 16 pull requests, all correct (0% false positives), and every intentional break is caught.
 7. **Performance benchmark (`criterion`):** synthetic repositories of 100 and 500 files; the target is in §11.2.
+   - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) generates the repositories in memory: ¾ TypeScript and ¼ Python, each file importing from three earlier modules, with eight functions and a class. 5% of the files change (an operator and an added statement). It runs the whole `blastree analyze` pipeline except git: parsing the unchanged files, then parse, diff, call graph, blast radius and risk.
+   - First measurement (Intel i7-11800H, Windows): 500 files in 130 ms with all 16 threads, 0.31 s with 4 threads (`RAYON_NUM_THREADS=4`, close to the runner's 4 vCPU); 100 files in 31 ms / 56 ms.
+   - For comparison, real pull requests end to end, git included: 0.5–0.7 s (ky, 97 source files; axios, 284; httpx, 60).
 
 ---
 
