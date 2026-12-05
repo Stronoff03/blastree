@@ -249,3 +249,4 @@ scenario!(python_package);
 
 scenario!(package_api_ts);
 scenario!(package_api_py);
+scenario!(go_module);

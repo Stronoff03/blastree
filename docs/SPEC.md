@@ -555,7 +555,7 @@ pub enum RiskTermKind {
 pub struct GraphInput<'a> {
     pub head: &'a [&'a ParsedFile],      // Every supported source file in the head tree
     pub base: &'a [&'a ParsedFile],      // Base versions of the files the pull request changed or deleted
-    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json (head)
+    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json, go.mod (head)
 }
 
 pub struct GraphOptions {
@@ -833,14 +833,15 @@ GumTree produces hundreds of node actions for a pull request; the report is per 
 | :--- | :--- | :--- | :--- |
 | 1 | Inside an import declaration | `ImportChanged` | Move: `Cosmetic` (`Structural` for a side-effect import); adding/removing a side-effect import: `Behavioral`; anything else: `Structural` |
 | 2 | In an export declaration's list (not inside the definition it declares) | `ExportChanged`; a removed re-export: `ExportRemoved` | `Structural`; a removed re-export: `BreakingApi` |
-| 3 | Inside a type annotation | `TypeAnnotationChanged` | `Structural` |
-| 4 | In the definition's own parameter list, outside default values | `SignatureChanged` | `Structural` (an incompatibility adds a separate `BreakingApi` evidence through §6.8) |
-| 5 | An updated anonymous token | `OperatorChanged` | `Behavioral` |
-| 6 | In the `condition` field of a `ControlFlow` node | `ConditionChanged` | `Behavioral` |
-| 7 | A literal | `LiteralChanged` | `Behavioral` |
-| 8 | An inserted/deleted/moved statement (its parent is a block) | `StatementInserted` / `StatementDeleted` / `StatementMoved` | `Behavioral` |
-| 9 | The nearest `return`/`throw` or call within the same statement | `ReturnOrThrowChanged` / `CallChanged` | `Behavioral` |
-| 10 | Anything else | by action: `StatementInserted` / `StatementDeleted` / `ExpressionChanged` / `StatementMoved` | `Behavioral` |
+| 3 | Inside a Go package clause (`package pricing`: the name importers refer to the package by; every added or deleted file has one) | `ExportChanged` | `Structural` |
+| 4 | Inside a type annotation | `TypeAnnotationChanged` | `Structural` |
+| 5 | In the definition's own parameter list, outside default values | `SignatureChanged` | `Structural` (an incompatibility adds a separate `BreakingApi` evidence through §6.8) |
+| 6 | An updated anonymous token | `OperatorChanged` | `Behavioral` |
+| 7 | In the `condition` field of a `ControlFlow` node | `ConditionChanged` | `Behavioral` |
+| 8 | A literal | `LiteralChanged` | `Behavioral` |
+| 9 | An inserted/deleted/moved statement (its parent is a block) | `StatementInserted` / `StatementDeleted` / `StatementMoved` | `Behavioral` |
+| 10 | The nearest `return`/`throw` or call within the same statement | `ReturnOrThrowChanged` / `CallChanged` | `Behavioral` |
+| 11 | Anything else | by action: `StatementInserted` / `StatementDeleted` / `ExpressionChanged` / `StatementMoved` | `Behavioral` |
 
    Special cases:
    - **Interfaces and types:** evidence inside interface/type definitions is `Structural` whatever the table says, since types have no runtime behavior. If the definition is exported, though, deleting or updating a member is `BreakingApi`, because it breaks its users.
@@ -889,7 +890,8 @@ A change's category is the **maximum** over all the rules that match it.
 **Package API (with a call graph):** "exported" above is per module. Inside a package, an internal module's exports are not API: nobody outside the repository can import them, and references inside it would make the change dangling (§7.4). So after the call graph is built, a `BreakingApi` change that leaves no dangling references is demoted to `Structural` when its symbol is not package API. Its breaking evidence becomes `Structural` and is marked "(not part of the package API)". A symbol is package API unless:
 - it is in a test file (§7.6);
 - it is in a Python module with a `_private` path component (`pkg/_utils.py`; `__init__.py` does not count), and no public package re-exports it;
-- it is in a TS/JS package whose `package.json` entry was mapped to a source file (§7.6), and that entry exposes neither the symbol, its class, nor its file (through `export *`).
+- it is in a TS/JS package whose `package.json` entry was mapped to a source file (§7.6), and that entry exposes neither the symbol, its class, nor its file (through `export *`);
+- it is in a Go file of `package main`, or below an `internal/` directory (only its own module can import it) or a `testdata/` directory (ignored by the go tool).
 
 TS/JS code outside such a package (an application, or an entry that could not be mapped) keeps the module-level rule. `blastree diff` and the browser extension have no call graph, so they keep it too. The rule came from the regression set (§12.6).
 
@@ -944,7 +946,7 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 
 ### 7.1. Indexing
 
-- `blastree-git` provides, in memory, the contents of every supported and non-excluded file in the head tree (`Vec<(path, contents)>`); `blastree-graph` never touches the file system. `package.json`, `tsconfig.json` and `jsconfig.json` arrive as text in `project_files`.
+- `blastree-git` provides, in memory, the contents of every supported and non-excluded file in the head tree (`Vec<(path, contents)>`); `blastree-graph` never touches the file system. `package.json`, `tsconfig.json`, `jsconfig.json` and `go.mod` arrive as text in `project_files`.
 - Files reach `blastree-graph` parsed (`ParsedFile`). Unchanged files are parsed once; for changed files, the head parse from the diff stage is reused. Reference resolution runs in parallel per file with `rayon` (the `parallel` feature); results are merged in file path order.
 
 **Graph:** a compact adjacency list of its own (node indices, edges deduplicated with a `BTreeMap`, each node's callers in key order). `petgraph` is not needed: the graph is used only for BFS over incoming edges, and the deterministic order is maintained by hand. An edge `A → B` means "A depends on B (calls, instantiates, renders, inherits from or uses it as a value)".
@@ -972,11 +974,18 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 4. `import pkg.mod as m` followed by `m.f()` → resolved as a qualified call.
 5. Names re-exported through `__init__.py` are followed like a barrel.
 
+**Go**
+1. A package is a directory. Every `go.mod` declares a module: its `module` path maps to the directory of the `go.mod`. `replace` directives whose target is a directory inside the repository (`=> ./tools`) map their module path too.
+2. An import path resolves to `<module directory>/<rest of the path>` through the module with the longest matching path (nested modules win). It must name a directory with at least one non-test `.go` file. Paths outside every module (the standard library, dependencies) are external packages.
+3. Unqualified names are looked up in the same file, then in the other files of the package (the same directory and `package` clause; test files see the other test files, non-test files do not see test files), then in dot imports (`import . "m"`).
+4. `pkg.Name` resolves `pkg` through the file's imports; only exported names of the package's non-test files match.
+
 **Implementation details**
 - `paths` patterns contain at most one `*`; when several patterns match, the one with the longest prefix wins, as in tsc. Targets are relative to `baseUrl`, or, without `baseUrl`, to the directory of the tsconfig that defines `paths`. `extends` is followed only for in-repo relative paths (at most 10 levels; in the array form the last element is the nearest base); package bases such as `@tsconfig/node18` are ignored. A tsconfig that cannot be parsed becomes a warning.
 - Python: `import a.b` binds `a` locally; a call `a.b.f()` descends from package `a` into submodule `b`. Directories without `__init__.py` count as namespace packages. When a name is looked up in a module, the order is: submodule, module-level definition, an import binding in that module (an indirect step), modules of `from m import *` (an indirect step).
+- Go: an import binds the name of the last path element, skipping a major version (`gopkg.in/yaml.v3` → `yaml`, `github.com/a/b/v2` → `b`), unless it has an alias; `_` imports bind nothing. A `go.mod` without a `module` line becomes a warning. A module declared by a `go.mod` wins over a `replace` of the same path.
 - Every indirect step, including barrels, Python import chains and inheritance, is followed for at most 5 levels.
-- **Relative** imports that resolve to no file are counted as `unresolved_imports`; non-relative ones are taken to be external packages and not counted.
+- **Relative** imports that resolve to no file are counted as `unresolved_imports`; non-relative ones are taken to be external packages and not counted. In Go, an import path inside one of the repository's modules counts as relative.
 
 ### 7.3. Edge Resolution and Confidence Levels
 
@@ -1002,7 +1011,14 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 - No heuristic is attempted when the name, or the first segment of the qualifier, is imported from a module outside the repository (`import axios from "axios"; axios.get()`).
 - No heuristic is attempted when a module in the repository was resolved but does not provide the name (and did not in base either).
 
-> In TS/JS and Python a function in one file cannot be called from another without being imported. `SameModule` therefore does not mean "a name match in the same folder", as in the draft, but "resolved through an indirect path". In package-scoped languages such as Go (Phase 7b) and Java, resolution within a package will also be `SameModule`.
+> In TS/JS and Python a function in one file cannot be called from another without being imported. `SameModule` therefore does not mean "a name match in the same folder", as in the draft, but "resolved through an indirect path". In package-scoped languages such as Go and Java, a name found in another file of the same package is also `SameModule`; a name in the same file, or behind an explicit import (`pricing.Total()`), is `Exact`.
+
+**Go specifics:**
+- **Receivers:** in `func (c *Client) Do()`, `c.helper()` resolves to the method `Client.helper`, which may be declared in any file of the package (`SameModule` from another file). Go has no `this`; the receiver is an ordinary name, so `this`/`self`/`super` get no special meaning.
+- **Embedded fields** (`type Server struct { Handler }`) and embedded interfaces act like base classes: their promoted methods are inherited members.
+- **Build variants:** when the package declares the same name in several files (`open_linux.go`, `open_windows.go`), a reference gets an edge to each of them; build constraints are not evaluated.
+- **No unqualified heuristic:** an unqualified name that is not in the package is a builtin (`len`, `append`) or a local variable; it cannot name a function of another package, so it never gets a heuristic edge. Calls on variables of unknown type (`e.Total()`) are matched to methods as in the other languages.
+- Any named Go type can have methods (`type Celsius float64`), not only structs and interfaces.
 
 ### 7.4. Deleted Symbols: Ghost Nodes and Dangling References
 
@@ -1041,11 +1057,12 @@ The graph is built from the head tree, but a symbol that was deleted, renamed or
 | `HttpRoute` | Python decorators: `@<x>.get/post/put/patch/delete/route/api_route` (Flask, FastAPI, blueprint/router). TS/JS: a handler passed as a value in a `<app\|router\|server>.<get\|post\|put\|patch\|delete\|all\|use\|route>(path, handler)` call. Next.js: `GET/POST/PUT/PATCH/DELETE` exported from `app/**/route.(ts\|js)` files; the default export of `pages/api/**`. Go: the last argument (a function name or literal) of a `<x>.<HandleFunc\|Handle\|GET\|Get\|POST\|Post...>(pattern, ..., handler)` call whose first argument is a string path (`"/users"`, or `"GET /users/{id}"` as in Go 1.22): `net/http`, gorilla/mux, gin, echo, chi, fiber. |
 | `Main` | Python: the `<module>` of a file containing an `if __name__ == "__main__":` block; a module-level function named `main`. TS/JS: the `<module>` of `package.json` `bin` files. Go: `func main` in `package main`. |
 | `ScheduledJob` | `@<x>.task`, `@shared_task`, `cron.schedule(expression, handler)`, Go `<x>.AddFunc(spec, handler)` (robfig/cron). |
-| `PublicPackageExport` | Exports of package entry files: `package.json` `main`/`module`/`exports` (resolved to a source file), the top-level package `__init__.py` in Python. **Not every export of every module is an entry point**; otherwise the risk score of a library would saturate at 100 on every pull request. |
+| `PublicPackageExport` | Exports of package entry files: `package.json` `main`/`module`/`exports` (resolved to a source file), the top-level package `__init__.py` in Python, the package in the directory of a `go.mod` in Go (unless it is `package main`). **Not every export of every module is an entry point**; otherwise the risk score of a library would saturate at 100 on every pull request. |
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
 
 **Implementation details**
 - `package.json` (at the root or in subdirectories): the `<module>` of `bin` files is `Main`; the exports of the `main`/`module`/`exports` files (every string value, including nested conditional export objects) are `PublicPackageExport`. Build output paths are mapped back to sources: first the path itself and its extensionless form are tried in TS order, then a `dist/`, `distribution/`, `lib/`, `build/` or `out/` prefix (and an `esm/`, `cjs/`, `mjs/` or `types/` folder right after it) is replaced with `src/` or `source/` (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`). The entry files, the files they reach through `export *`, and every `PublicPackageExport` symbol form the package API of §6.7. Re-exports of the entry file are followed: the exports of a target file opened with `export * from`, and the symbols opened with `export { x } from`, become `PublicPackageExport` as well.
+- Go: the exported top-level names of the non-test files at a module's root directory become `PublicPackageExport`.
 - A Python top-level package is an `__init__.py` directly below a source root. Its top-level exports, and the symbols its import bindings not starting with `_` resolve to, become `PublicPackageExport` (`from .pricing import total` → `pricing.total`).
 - The `<module>` and exports of a file matching the `[entry_points] files` glob; a definition decorated with one of `decorators` (e.g. `app.route`); and a handler passed as the last argument to a `call_patterns` call (e.g. `app.get`; resolved if a name, the symbol containing the call if an inline function) become `Configured`.
 - When a node matches several rules, the first kind assigned stays (language hints, configured rules, `package.json`, Python packages, in that order).
@@ -1082,7 +1099,7 @@ All calculations use **integer arithmetic** (no floating-point differences acros
 ## 8. Multi-Language Support Strategy
 
 - **Phase 1 languages:** TypeScript/TSX/JavaScript (the two languages of `tree-sitter-typescript` + `tree-sitter-javascript`; one adapter family, since their node kinds are largely shared) and Python (`tree-sitter-python`).
-- **Go** (`tree-sitter-go`, Phase 7): the parser, canonicalization and the diff rules are done; the call graph does not resolve Go packages yet (imports stay unresolved, calls inside a package are `Heuristic`). Phase 7b adds that: `go.mod` module paths, a package as a directory, and `SameModule` for calls between the files of one package.
+- **Go** (`tree-sitter-go`, Phase 7): the parser, canonicalization, the diff rules and the call graph (§7.2, §7.3): `go.mod` module paths, a package as a directory, `SameModule` for calls between the files of one package, `Exact` through imports.
 - **Later expansion languages:** Rust, Java. In package-scoped languages (Go, Java), resolution within the same package is `SameModule`.
 - **Tree-sitter version compatibility:** the grammar crates must lie within the ABI range supported by the core `tree-sitter` crate; versions are pinned together in the workspace, and a smoke test checks that every grammar loads.
 - **Files outside the AST:** Markdown, YAML, JSON and unsupported languages are not skipped silently; the report lists them transparently, with line statistics, in a "files not analyzed on the AST" section.
@@ -1465,7 +1482,7 @@ The phases are implemented in order; each phase is committed once its acceptance
 ### Phase 7 — Go
 - **Work:** Go as the fourth language, in two steps. 7a: the grammar, the adapter (canonicalization, definitions, references, signatures, entry point hints), the file policy and the diff rules (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: the call graph (module resolution with `go.mod`, a package as a directory, `SameModule` edges, the package API rule for `internal/` directories), then a gofmt corpus and Go pull requests in the regression set.
 - **Acceptance criteria:** gofmt-only changes are `Cosmetic`; the Go API rules of §6.7 and §6.8 are covered by tests; the browser extension's WASM still builds; in 7b, callers in other packages are found through imports.
-- **Status:** 7a is done. `tree-sitter-go` is pure C with no external scanner, and the WASM module builds with it. Tests: Go cases in `blastree-ast/tests/equivalence.rs` and `extraction.rs`, the diff scenario `go_api`, and Go signature rules in `signature.rs`.
+- **Status:** 7a is done. `tree-sitter-go` is pure C with no external scanner, and the WASM module builds with it. Tests: Go cases in `blastree-ast/tests/equivalence.rs` and `extraction.rs`, the diff scenario `go_api`, and Go signature rules in `signature.rs`. The call graph of 7b is done: the graph scenario `go_module` covers imports between packages, calls between the files of a package, receivers, an external test package, build variants, a dot import, a deleted exported function still called from another package, the `internal/` rule and the module root's public API; the `go.mod` parser is a unit test in `resolve.rs`. The gofmt corpus and the Go pull requests of the regression set are still open.
 
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
@@ -1539,4 +1556,4 @@ The phases are implemented in order; each phase is committed once its acceptance
 - Recognizing function ↔ method conversions (moving into a class) as moves.
 - An incremental parse cache.
 - More languages: Rust, Java.
-- Go: receiver (`T` ↔ `*T`) and type parameter changes in signatures; exported package-level `var`/`const` as API; gofmt's `-s` simplifications (`[]T{T{1}}` = `[]T{{1}}`).
+- Go: receiver (`T` ↔ `*T`) and type parameter changes in signatures; exported package-level `var`/`const` as API; gofmt's `-s` simplifications (`[]T{T{1}}` = `[]T{{1}}`); type inference for method calls on variables (`e := &Engine{}; e.Total()` is `Heuristic`); evaluating build constraints; `go.work` and `vendor/` directories.

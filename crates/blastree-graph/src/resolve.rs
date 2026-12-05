@@ -1,4 +1,4 @@
-//! Module resolution for TypeScript/JavaScript and Python (SPEC §7.2).
+//! Module resolution for TypeScript/JavaScript, Python and Go (SPEC §7.2).
 //!
 //! Paths are repository-relative with `/` separators; the root directory is
 //! the empty string. Whether a file exists is asked through a callback, so the
@@ -10,21 +10,42 @@ use serde_json::Value;
 
 /// A resolved module. TypeScript modules are files; a Python module is a file,
 /// a package (`__init__.py` plus its directory) or a namespace package (a
-/// directory only).
+/// directory only); a Go package is a directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct ModuleRef {
     pub file: Option<String>,
-    /// Python package directory whose submodules can be looked up.
+    /// Python package directory whose submodules can be looked up, or the
+    /// directory of a Go package.
     pub package_dir: Option<String>,
+    /// A Go package: its members are the exported names of its files.
+    pub go: bool,
 }
 
 impl ModuleRef {
-    fn file(path: String) -> Self {
+    pub(crate) fn file(path: String) -> Self {
         Self {
             file: Some(path),
             package_dir: None,
+            go: false,
         }
     }
+
+    fn go_package(dir: String) -> Self {
+        Self {
+            file: None,
+            package_dir: Some(dir),
+            go: true,
+        }
+    }
+}
+
+/// A Go module of the repository: the `module` path of a `go.mod` and its
+/// directory, or a `replace` directive that points into the repository.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GoModule {
+    pub path: String,
+    /// Repository-relative directory (`""` for the root).
+    pub dir: String,
 }
 
 const TS_EXTENSIONS: [&str; 9] = [
@@ -53,6 +74,8 @@ pub(crate) struct TsConfig {
 pub(crate) struct ModuleResolver {
     pub ts: Option<TsConfig>,
     pub python_roots: Vec<String>,
+    /// Sorted by path, longest first, so nested modules win.
+    pub go_modules: Vec<GoModule>,
 }
 
 impl ModuleResolver {
@@ -128,6 +151,116 @@ impl ModuleResolver {
     }
 }
 
+impl ModuleResolver {
+    /// Resolves a Go import path to a package directory of the repository.
+    /// `has_package` says whether a directory holds Go files.
+    pub(crate) fn resolve_go(
+        &self,
+        import: &str,
+        has_package: &dyn Fn(&str) -> bool,
+    ) -> Option<ModuleRef> {
+        let module = self.go_module_of(import)?;
+        let rest = import[module.path.len()..].trim_start_matches('/');
+        let dir = join(&module.dir, rest)?;
+        has_package(&dir).then(|| ModuleRef::go_package(dir))
+    }
+
+    /// True when `import` names a package inside one of the repository's Go
+    /// modules (whether or not the package exists).
+    pub(crate) fn is_internal_go(&self, import: &str) -> bool {
+        self.go_module_of(import).is_some()
+    }
+
+    fn go_module_of(&self, import: &str) -> Option<&GoModule> {
+        self.go_modules.iter().find(|m| {
+            import == m.path
+                || import
+                    .strip_prefix(m.path.as_str())
+                    .is_some_and(|rest| rest.starts_with('/'))
+        })
+    }
+}
+
+/// The Go modules declared by the `go.mod` files among the project files:
+/// each `module` path, plus `replace` directives whose target is a directory
+/// inside the repository. A `go.mod` without a `module` line becomes a
+/// warning.
+pub(crate) fn load_go_modules(
+    project_files: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Vec<GoModule> {
+    let mut modules = Vec::new();
+    let mut replaces = Vec::new();
+    for (path, text) in project_files {
+        if path != "go.mod" && !path.ends_with("/go.mod") {
+            continue;
+        }
+        let dir = dirname(path);
+        let mut module = None;
+        let mut in_replace_block = false;
+        for line in text.lines() {
+            let line = line.split("//").next().unwrap_or_default().trim();
+            if in_replace_block {
+                if line == ")" {
+                    in_replace_block = false;
+                } else {
+                    replaces.extend(go_replace(dir, line));
+                }
+                continue;
+            }
+            let mut words = line.splitn(2, char::is_whitespace);
+            match (words.next(), words.next().map(str::trim)) {
+                (Some("module"), Some(name)) if module.is_none() => {
+                    module = Some(unquote(name).to_string());
+                }
+                (Some("replace"), Some("(")) => in_replace_block = true,
+                (Some("replace"), Some(rest)) => replaces.extend(go_replace(dir, rest)),
+                _ => {}
+            }
+        }
+        match module {
+            Some(name) if !name.is_empty() => modules.push(GoModule {
+                path: name,
+                dir: dir.to_string(),
+            }),
+            _ => warnings.push(format!("`{path}` has no module path")),
+        }
+    }
+    // A module declared in the repository wins over a replace of the same path.
+    for replace in replaces {
+        if !modules.iter().any(|m| m.path == replace.path) {
+            modules.push(replace);
+        }
+    }
+    modules.sort_by(|a, b| {
+        b.path
+            .len()
+            .cmp(&a.path.len())
+            .then_with(|| a.path.cmp(&b.path))
+            .then_with(|| a.dir.cmp(&b.dir))
+    });
+    modules.dedup_by(|a, b| a.path == b.path);
+    modules
+}
+
+/// `example.com/x v1.2.0 => ../x`: a replacement by a local directory.
+fn go_replace(dir: &str, spec: &str) -> Option<GoModule> {
+    let (left, right) = spec.split_once("=>")?;
+    let path = unquote(left.split_whitespace().next()?);
+    let target = unquote(right.split_whitespace().next()?);
+    if !(target.starts_with("./") || target.starts_with("../")) {
+        return None;
+    }
+    Some(GoModule {
+        path: path.to_string(),
+        dir: join(dir, target)?,
+    })
+}
+
+fn unquote(s: &str) -> &str {
+    s.trim_matches(|c| c == '"' || c == '`')
+}
+
 /// A Python submodule `name` of a package directory.
 pub(crate) fn py_submodule(
     package_dir: &str,
@@ -152,11 +285,13 @@ fn py_module(
         return Some(ModuleRef {
             file: Some(init),
             package_dir: Some(base.to_string()),
+            go: false,
         });
     }
     has_dir(base).then(|| ModuleRef {
         file: None,
         package_dir: Some(base.to_string()),
+        go: false,
     })
 }
 
@@ -386,6 +521,89 @@ mod tests {
     }
 
     #[test]
+    fn go_modules_and_packages() {
+        let mut files = BTreeMap::new();
+        files.insert(
+            "go.mod".to_string(),
+            "// The shop.
+module example.com/shop // trailing
+
+go 1.22
+
+require (
+	github.com/x/y v1.0.0
+)
+
+replace example.com/tools v0.1.0 => ./third_party/tools
+replace (
+	github.com/x/y => ../outside
+	example.com/vendored => \"./vendored\"
+	github.com/z/z => github.com/z/z v2.0.0
+)
+"
+            .to_string(),
+        );
+        files.insert(
+            "plugins/go.mod".to_string(),
+            "module example.com/shop/plugins
+"
+            .to_string(),
+        );
+        files.insert(
+            "broken/go.mod".to_string(),
+            "go 1.22
+"
+            .to_string(),
+        );
+        let mut warnings = Vec::new();
+        let modules = load_go_modules(&files, &mut warnings);
+        let listed: Vec<(&str, &str)> = modules
+            .iter()
+            .map(|m| (m.path.as_str(), m.dir.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("example.com/shop/plugins", "plugins"),
+                ("example.com/vendored", "vendored"),
+                ("example.com/tools", "third_party/tools"),
+                ("example.com/shop", ""),
+            ]
+        );
+        assert_eq!(warnings, ["`broken/go.mod` has no module path"]);
+
+        let resolver = ModuleResolver {
+            ts: None,
+            python_roots: Vec::new(),
+            go_modules: modules,
+        };
+        let dirs = ["", "pricing", "plugins/stripe", "third_party/tools/lint"];
+        let has = |d: &str| dirs.contains(&d);
+        let dir = |import: &str| {
+            resolver
+                .resolve_go(import, &has)
+                .and_then(|m| m.package_dir)
+        };
+        assert_eq!(dir("example.com/shop").as_deref(), Some(""));
+        assert_eq!(dir("example.com/shop/pricing").as_deref(), Some("pricing"));
+        // The nested module owns its directory.
+        assert_eq!(
+            dir("example.com/shop/plugins/stripe").as_deref(),
+            Some("plugins/stripe")
+        );
+        assert_eq!(
+            dir("example.com/tools/lint").as_deref(),
+            Some("third_party/tools/lint")
+        );
+        assert_eq!(dir("example.com/shop/missing"), None);
+        assert_eq!(dir("example.com/shopping"), None);
+        assert_eq!(dir("fmt"), None);
+        assert!(resolver.is_internal_go("example.com/shop/missing"));
+        assert!(!resolver.is_internal_go("example.com/shopping/x"));
+        assert!(!resolver.is_internal_go("net/http"));
+    }
+
+    #[test]
     fn joins_and_normalizes() {
         assert_eq!(join("src/a", "../b/c").as_deref(), Some("src/b/c"));
         assert_eq!(join("", "./x").as_deref(), Some("x"));
@@ -406,6 +624,7 @@ mod tests {
         let r = ModuleResolver {
             ts: None,
             python_roots: vec![],
+            go_modules: vec![],
         };
         let resolve = |spec| {
             r.resolve_ts("src/app.ts", spec, &exists)
@@ -442,6 +661,7 @@ mod tests {
         let r = ModuleResolver {
             ts: Some(ts),
             python_roots: vec![],
+            go_modules: vec![],
         };
         let sources = ["src/lib/money.ts", "src/core/main.ts", "src/util.ts"];
         let exists = exists_in(&sources);
@@ -468,6 +688,7 @@ mod tests {
         let r = ModuleResolver {
             ts: None,
             python_roots: vec![String::new(), "src".to_string()],
+            go_modules: vec![],
         };
         let resolve = |from, m| r.resolve_py(from, m, &exists, &has_dir);
         assert_eq!(

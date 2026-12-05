@@ -1017,6 +1017,7 @@ fn classify(
     let mut default_value = false;
     let mut flow: Option<SemanticRole> = None;
     let mut statement_passed = false;
+    let mut package_clause = false;
 
     let mut cursor = Some(id);
     while let Some(c) = cursor {
@@ -1024,6 +1025,7 @@ fn classify(
             break;
         }
         let node = arena.node(c);
+        package_clause |= arena.kind(c) == "package_clause";
         match node.role {
             SemanticRole::ImportDecl => {
                 import.get_or_insert(c);
@@ -1087,6 +1089,11 @@ fn classify(
         if act == Act::Deleted && export == id && grammar::is_reexport(arena, export) {
             return (ExportRemoved, BreakingApi);
         }
+        return (ExportChanged, Structural);
+    }
+    // Go `package pricing`: the name importers refer to the package by, not
+    // code that runs. It comes and goes with every added or deleted file.
+    if package_clause {
         return (ExportChanged, Structural);
     }
     if type_annotation {
