@@ -20,6 +20,10 @@ pub enum NodeTreatment {
     Drop,
     /// Replaced by its only named child (redundant grouping parentheses).
     Unwrap,
+    /// Replaced by its child in this field; the other children are dropped
+    /// (a redundant part of an equivalent longer spelling, such as the
+    /// element type that `gofmt -s` removes from `[]T{T{}}`).
+    UnwrapField(&'static str),
     /// Collapsed into one leaf with a canonical label (string, number...).
     Atomic,
     /// Excluded from the hash and recorded in the cosmetic channel.

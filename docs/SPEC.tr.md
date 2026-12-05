@@ -324,6 +324,7 @@ pub enum NodeTreatment {
     Keep,      // Normal düğüm
     Drop,      // Anlamsız ayraç token'ı: `,` `;` `(` `)` `{` `}` `[` `]` ...
     Unwrap,    // Tek çocuğuyla değiştirilir: gereksiz gruplama parantezi
+    UnwrapField(&'static str), // Bu alandaki çocuğuyla değiştirilir, gerisi atılır: `[]T{T{}}` -> `[]T{{}}`
     Atomic,    // Alt ağacı tek yaprağa indirgenir: string, sayı, regex
     Trivia,    // Hash dışı kozmetik kanal: yorum, docstring
 }
@@ -718,8 +719,12 @@ Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_
 | Go `import "a"` vs `import ("a")`; `var x int` vs `var (x int)` | Tek başına bir import veya değişken bildirimi, gruplu biçimdeki gibi sentetik bir `import_spec_list` / `var_spec_list` içinde hash'lenir. (`const` ve `type` gruplarının şekli zaten aynıdır.) |
 | Go import sırası: `import ("os"; "fmt")` vs `import ("fmt"; "os")` | Bir import listesinin bildirimleri sırasız kümedir (gofmt zaten sıralar). |
 | Go `for ;; {}` vs `for {}`; fazladan `;` | Boş `for_clause` ve `empty_statement` atılır. |
+| Go `func f() (int)` vs `func f() int` | Tek bir adsız tip içeren sonuç listesi o tiple değiştirilir (`Unwrap`). Adlı sonuç, `(n int)`, korunur. |
+| `gofmt -s`: `[]T{T{1}}` vs `[]T{{1}}`; `[]*T{&T{1}}` vs `[]*T{{1}}`; `map[K]V{K{1}: V{2}}` vs `map[K]V{{1}: {2}}` | `UnwrapField("body")`: bir dizi, dilim veya map literal'inin elemanı, anahtarı veya değeri olarak yazılmış bir bileşik literal, tipi eleman, anahtar veya değer tipiyle aynı yazılmışsa (boşluklar yok sayılır) `{...}` gövdesiyle değiştirilir. Dıştaki literal'in tipi kendi metninden, o da atlanmışsa çevresindeki literal'den okunur. `&T{...}` için beklenen tip `*T` olmalıdır ve `&` de gider (`UnwrapField("operand")`). gofmt gibi kural yalnızca sözdizimine bakar: struct tipli `S{T{}}` ya da `[]any{T{}}` `T`'sini korur. |
+| `gofmt -s`: `s[a:len(s)]` vs `s[a:]` | Dilim ifadesinin sonu `len(s)` ise, `s` dilimlenen tanımlayıcının kendisiyse ve kapasite yoksa atılır. `s.f[a:len(s.f)]` korunur, gofmt da korur. |
+| `gofmt -s`: `for x, _ = range v` vs `for x = range v`; `for _ = range v` vs `for range v` | `range` ifadesinin boş (`_`) ikinci değişkeni atılır; tamamen boş sol taraf `=` veya `:=` ile birlikte atılır. |
 
-> **Sınır:** Bu kurallar Prettier, Black ve gofmt'nin yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier/Black çıktılarından oluşan bir test korpusu ile ölçülür (§12); gofmt için şimdilik eşdeğerlik testleri var, henüz korpus yok.
+> **Sınır:** Bu kurallar Prettier, Black ve gofmt'nin (`-s` ile ve `-s` olmadan) yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier, Black ve gofmt çıktılarından oluşan bir test korpusu ile ölçülür (§12).
 
 ### 6.3. Merkle Hash
 
@@ -731,7 +736,7 @@ iç düğüm: H = blake3( 0x01 || u32_le(len(kind)) || kind || u32_le(n) || H(ch
 ```
 
 - `kind` olarak `canonical_kind` **metni** kullanılır, sayısal `kind_id` değil: aynı aileden farklı gramerler (TS, TSX, JS) farklı `kind_id`'lere sahiptir ve `.ts` → `.tsx` taşımalarının eşleşebilmesi gerekir.
-- `Trivia` ve `Drop` düğümleri hash'e girmez; `Unwrap` düğümünün yerine çocuğu girer; `Atomic` düğüm kanonik etiketli bir yaprak olarak girer.
+- `Trivia` ve `Drop` düğümleri hash'e girmez; `Unwrap` düğümünün yerine çocuğu, `UnwrapField` düğümünün yerine o alandaki çocuğu girer; `Atomic` düğüm kanonik etiketli bir yaprak olarak girer.
 - Sembol adları (tanımlayıcılar) hash'e dahildir; yeniden adlandırma hash'i değiştirir ve bottom-up eşleme ile yakalanır (§6.4).
 
 **Sonuç:** Bir fonksiyon 200 satır aşağı taşınırsa, tek satırdan beş satıra bölünürse, yorumları değişirse, tırnak stili veya trailing comma'ları değişirse alt ağaç hash'i aynı kalır.
@@ -1383,18 +1388,20 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - Python parametre adı değişimi → `BreakingApi`; TS parametre adı değişimi → `Structural`
    - Koşul tersine çevirme → `Behavioral` + `ConditionChanged` kanıtı
    - Docstring değişimi → `Cosmetic`; import sırası → `Cosmetic`
-   - Prettier/Black'ten geçirilmiş dosya → tamamı `Cosmetic`
+   - Prettier, Black veya gofmt'den (`gofmt -s` dahil) geçirilmiş dosya → tamamı `Cosmetic`
    - Dinamik çağrı → `Heuristic`; barrel üzerinden import → `SameModule`; JSX kullanımı → kenar
-3. **Formatlayıcı korpusu:** Gerçek Prettier ve Black çıktıları (çevrimdışı üretilip commit'lenmiş) üzerinde kozmetik tespit oranı ölçülür; hedef %100.
-   - `tests/fixtures/formatters/src` dağınık biçimde elle yazılmış yedi TS, TSX, JS ve Python dosyası içerir. Her biri iki ayar setiyle Prettier'dan veya Black'ten geçirilir (`scripts/format-corpus.mjs`; araç sürümleri ve ayarlar o klasörün README'sinde).
-   - `crates/blastree-diff/tests/formatters.rs` her sürüm çiftini karşılaştırır (21 çift): her değişiklik `Cosmetic` olmalı, hiçbir satır semantik sayılmamalıdır.
+3. **Formatlayıcı korpusu:** Gerçek Prettier, Black ve gofmt çıktıları (çevrimdışı üretilip commit'lenmiş) üzerinde kozmetik tespit oranı ölçülür; hedef %100.
+   - `tests/fixtures/formatters/src` dağınık biçimde elle yazılmış on TS, TSX, JS, Python ve Go dosyası içerir. Her biri iki ayar setiyle Prettier'dan, Black'ten veya gofmt'den geçirilir; stil ayarı olmayan gofmt için bunlar düz `gofmt` ve `gofmt -s`'dir (`scripts/format-corpus.mjs`; araç sürümleri ve ayarlar o klasörün README'sinde).
+   - `crates/blastree-diff/tests/formatters.rs` her sürüm çiftini karşılaştırır (30 çift): her değişiklik `Cosmetic` olmalı, hiçbir satır semantik sayılmamalıdır.
    - İlk çalıştırma 27 yanlış bulgu buldu. Bunlardan JSX'te `{" "}`, `new Foo`, fazladan `;`, baştaki `|`/`&`, `class A():` kuralları (§6.2e) ve imza tiplerinin hash ile karşılaştırılması (§6.8) doğdu. Oran artık %100.
+   - Go dosyalarının ilk çalıştırması 22 yanlış bulgu buldu: düz gofmt tek sonuç tipinin parantezlerini atar (`func f() (int)`), `gofmt -s` ise bileşik literal'leri, `len` ile biten dilimleri ve boş `range` değişkenlerini yeniden yazar. Bundan §6.2e'nin sonundaki Go kuralları ve `UnwrapField` işlemi doğdu. Sayı önekleri, import sırası, noktalı virgüller ve hizalama zaten eşdeğerdi.
 4. **Determinizm testi:** Aynı analiz iki kez ve Linux/Windows'ta çalıştırılır; çıktılar bayt-bayt eşit olmalıdır. Uçtan uca testler (`crates/blastree-cli/tests/analyze.rs`) `CARGO_TARGET_TMPDIR` altında gerçek git repoları kurar: base `main`'e, head `feature`'a commit'lenir; yazar, tarih ve git konfigürasyonu sabitlenir (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), böylece commit SHA'ları ve snapshot'lar her makinede aynıdır. Dosyalar `fs::copy` ile değil yeniden yazılarak oluşturulur: Windows'ta kopya kaynak dosyanın değiştirilme zamanını korur ve aynı boyutlu bir değişiklik git index'ine değişmemiş görünür.
 5. **Şema doğrulama:** SARIF çıktısı resmi 2.1.0 şemasına, JSON çıktısı `schema_version: 1` sözleşmesine karşı doğrulanır.
-6. **Gerçek PR regresyon seti:** Açık kaynak TypeScript ve Python repolarından en az 10 gerçek refactor/bugfix PR'ı; yanlış pozitif oranı ölçülür. Hedef: `BreakingApi` yanlış pozitif oranı < %5.
+6. **Gerçek PR regresyon seti:** Açık kaynak TypeScript ve Python repolarından (Faz 7'den beri Go'dan da) en az 10 gerçek refactor/bugfix PR'ı; yanlış pozitif oranı ölçülür. Hedef: `BreakingApi` yanlış pozitif oranı < %5.
    - `scripts/regression.mjs`, 8 projeden (ky, zustand, commander.js, axios, httpx, requests, click, attrs) 12 sıradan PR ile 4 kasıtlı kırıcı PR'ı çalıştırır. Kararlar [`regression.md`](regression.md)'dedir; betik ağ erişimi gerektirdiği için CI'da çalışmaz.
    - İlk çalıştırma sıradan PR'larda 8 `BreakingApi` bulgusu verdi, hepsi yanlış pozitifti: iç modüllerin export'ları. Bundan paket API'si kuralı doğdu (§6.7).
    - Son çalıştırma: 16 PR'da 5 bulgu, hepsi doğru (%0 yanlış pozitif); kasıtlı kırıcı değişikliklerin hepsi yakalanıyor.
+   - Go (Faz 7b): 7 projeden (chi, cobra, gin, zap, echo, testify, logrus) 15 sıradan PR ve 4 kasıtlı kırıcı PR. Sıradan PR'lar hiç `BreakingApi` bulgusu vermez; `internal/` altında silinen export edilmiş bir fonksiyonu paket API kuralı düşürür. 4 kırıcı PR 11 bulgu verir, hepsi doğru. Setin tamamı artık 15 projeden 35 PR'dır ve yanlış pozitif oranı %0'dır.
 7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) repoları bellekte üretir: ¾ TypeScript, ¼ Python; her dosya önceki üç modülden import eder, sekiz fonksiyon ve bir sınıf içerir. Dosyaların %5'i değişir (bir operatör ve eklenen bir deyim). git hariç `blastree analyze` akışının tamamı çalışır: değişmeyen dosyaların parse'ı, ardından parse, diff, çağrı grafiği, etki alanı ve risk.
    - İlk ölçüm (Intel i7-11800H, Windows): 500 dosya 16 iş parçacığıyla 130 ms, 4 iş parçacığıyla 0,31 sn (`RAYON_NUM_THREADS=4`, runner'ın 4 vCPU'suna yakın); 100 dosya 31 ms / 56 ms.
@@ -1451,7 +1458,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 ### Faz 7 — Go
 - **Yapılacaklar:** Dördüncü dil olarak Go, iki adımda. 7a: gramer, adaptör (kanonikleştirme, tanımlar, referanslar, imzalar, giriş noktası ipuçları), dosya politikası ve diff kuralları (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: çağrı grafiği (`go.mod` ile modül çözümleme, dizin olarak paket, `SameModule` kenarları, `internal/` dizinleri için paket API kuralı), ardından bir gofmt korpusu ve regresyon setine Go PR'ları.
 - **Kabul kriteri:** Yalnızca gofmt değişiklikleri `Cosmetic`'tir; §6.7 ve §6.8'deki Go API kuralları testlerle kapsanır; tarayıcı eklentisinin WASM'ı derlenmeye devam eder; 7b'de başka paketlerdeki çağırıcılar import'lar üzerinden bulunur.
-- **Durum:** 7a tamam. `tree-sitter-go` harici tarayıcısı (scanner) olmayan saf C'dir ve WASM modülü onunla derlenir. Testler: `blastree-ast/tests/equivalence.rs` ve `extraction.rs` içindeki Go durumları, `go_api` diff senaryosu ve `signature.rs` içindeki Go imza kuralları. 7b'nin çağrı grafiği tamam: `go_module` graph senaryosu paketler arası import'ları, bir paketin dosyaları arasındaki çağrıları, alıcıları, harici bir test paketini, derleme varyantlarını, bir nokta import'unu, başka bir paketten hâlâ çağrılan silinmiş bir export edilmiş fonksiyonu, `internal/` kuralını ve modül kökünün açık API'sini kapsar; `go.mod` ayrıştırıcısı `resolve.rs` içinde bir birim testidir. gofmt korpusu ve regresyon setinin Go PR'ları hâlâ açık.
+- **Durum:** 7a tamam. `tree-sitter-go` harici tarayıcısı (scanner) olmayan saf C'dir ve WASM modülü onunla derlenir. Testler: `blastree-ast/tests/equivalence.rs` ve `extraction.rs` içindeki Go durumları, `go_api` diff senaryosu ve `signature.rs` içindeki Go imza kuralları. 7b'nin çağrı grafiği tamam: `go_module` graph senaryosu paketler arası import'ları, bir paketin dosyaları arasındaki çağrıları, alıcıları, harici bir test paketini, derleme varyantlarını, bir nokta import'unu, başka bir paketten hâlâ çağrılan silinmiş bir export edilmiş fonksiyonu, `internal/` kuralını ve modül kökünün açık API'sini kapsar; `go.mod` ayrıştırıcısı `resolve.rs` içinde bir birim testidir. gofmt korpusu (§12.3) ve regresyon setinin Go PR'ları (§12.6) da tamam; böylece Faz 7 bitti.
 
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
@@ -1525,4 +1532,4 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - Fonksiyon ↔ metot dönüşümlerinin (sınıfa taşıma) taşıma olarak tanınması.
 - Artımlı (incremental) parse önbelleği.
 - Diğer diller: Rust, Java.
-- Go: imzalarda alıcı (`T` ↔ `*T`) ve tip parametresi değişiklikleri; export edilen paket seviyesi `var`/`const`'ların API sayılması; gofmt'nin `-s` sadeleştirmeleri (`[]T{T{1}}` = `[]T{{1}}`); değişkenler üzerindeki metot çağrıları için tip çıkarımı (`e := &Engine{}; e.Total()` `Heuristic`'tir); derleme kısıtlarının değerlendirilmesi; `go.work` ve `vendor/` dizinleri.
+- Go: imzalarda alıcı (`T` ↔ `*T`) ve tip parametresi değişiklikleri; export edilen paket seviyesi `var`/`const`'ların API sayılması; değişkenler üzerindeki metot çağrıları için tip çıkarımı (`e := &Engine{}; e.Total()` `Heuristic`'tir); derleme kısıtlarının değerlendirilmesi; `go.work` ve `vendor/` dizinleri.

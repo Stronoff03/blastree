@@ -1,6 +1,6 @@
 //! The formatter corpus (SPEC §12.3): hand-written sources in
-//! `tests/fixtures/formatters/src`, and their real Prettier and Black output
-//! under two option sets each (regenerated with `scripts/format-corpus.mjs`).
+//! `tests/fixtures/formatters/src`, and their real Prettier, Black and gofmt
+//! output under two option sets each (regenerated with `scripts/format-corpus.mjs`).
 //!
 //! Reformatting changes no behavior, so every pair of versions of a file must
 //! diff to cosmetic changes only, with no semantic lines.
@@ -30,6 +30,8 @@ fn parse(path: &str, source: &str) -> ParsedFile {
 fn versions(file: &str) -> Vec<(String, String)> {
     let variants: &[&str] = if file.ends_with(".py") {
         &["black-default", "black-narrow"]
+    } else if file.ends_with(".go") {
+        &["gofmt-default", "gofmt-simplify"]
     } else {
         &["prettier-default", "prettier-compact"]
     };
@@ -99,7 +101,7 @@ fn reformatting_is_cosmetic() {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     files.sort();
-    assert!(files.len() >= 7, "the corpus is missing files: {files:?}");
+    assert!(files.len() >= 10, "the corpus is missing files: {files:?}");
 
     let mut pairs = 0;
     let mut failures = Vec::new();

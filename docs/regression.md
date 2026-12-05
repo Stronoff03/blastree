@@ -1,6 +1,6 @@
 # Real pull request regression set
 
-SPEC §12.6 asks for at least 10 real refactoring or bug fix pull requests from open source TypeScript and Python projects, with a `BreakingApi` false positive rate below 5%. This page records the set and the results. To reproduce it:
+SPEC §12.6 asks for at least 10 real refactoring or bug fix pull requests from open source TypeScript and Python projects (Go was added with Phase 7), with a `BreakingApi` false positive rate below 5%. This page records the set and the results. To reproduce it:
 
 ```sh
 cargo build --release -p blastree-cli
@@ -9,7 +9,7 @@ node scripts/regression.mjs --work <scratch dir> --blastree target/release/blast
 
 Each pull request is one commit on the project's default branch (a squash merge). Blastree compares its parent (base) with the commit (head), and every `BreakingApi` finding is checked by hand against the project's public API.
 
-**What counts as a false positive:** a `BreakingApi` finding that no user of the published package could notice. That means the symbol is not reachable from the package's entry points (`package.json` `main`/`exports`, or a public Python module), and nothing in the repository still references it.
+**What counts as a false positive:** a `BreakingApi` finding that no user of the published package could notice. That means the symbol is not reachable from the package's entry points (`package.json` `main`/`exports`, a public Python module, or a Go package outside `internal/` that is not `package main`), and nothing in the repository still references it.
 
 ## Ordinary refactors and fixes (no public API change)
 
@@ -48,14 +48,57 @@ These pull requests break the public API on purpose. They check that the package
 
 The first run of the controls also flagged a deleted test method (`TestFunctional.test_cmp_deprecated_attribute` in `tests/test_functional.py`). That led to the last part of the rule: test files are never API.
 
+## Go
+
+The Go pull requests were added with Phase 7b, after the Go package API rule (SPEC §6.7) was already in place, so they have no "before" run.
+
+### Ordinary refactors and fixes
+
+| Pull request | Kind | `BreakingApi` | Behavioral / Structural / Cosmetic | Risk |
+| :--- | :--- | :---: | :--- | :---: |
+| go-chi/chi `ae6be74` Simplify chi.URLParam, call chi.URLParamFromCtx (#1168) | refactor | 0 | 1 / 0 / 0 | 100 |
+| go-chi/chi `5ac7a82` Remove superfluous import aliases (#1166) | import cleanup, 6 files | 0 | 0 / 6 / 0 | 0 |
+| go-chi/chi `be60b2e` Simplify chi.walk with slices.Concat (#1053) | refactor | 0 | 1 / 1 / 0 | 37 |
+| go-chi/chi `51c977c` Refactor to use atomic type (#1019) | refactor | 0 | 2 / 1 / 0 | 26 |
+| spf13/cobra `117698a` replace several vars with consts (#2328) | refactor | 0 | 1 / 0 / 0 | 8 |
+| gin-gonic/gin `488f8c3` replace magic numbers with named constants (#4529) | refactor | 0 | 1 / 0 / 0 | 100 |
+| gin-gonic/gin `c79f5d4` optimize error message concatenation (#4685) | refactor | 0 | 1 / 0 / 0 | 100 |
+| gin-gonic/gin `e3118cc` for loop can be modernized using range over int (#4392) | refactor, 7 files | 0 | 9 / 0 / 0 | 100 |
+| gin-gonic/gin `3ab698d` refactor(recovery): smart error comparison (#4142) | refactor | 0 | 2 / 1 / 0 | 100 |
+| gin-gonic/gin `1d5b9ba` rename getQueryCache/getFormCache (#2375) | unexported rename | 0 | 6 / 2 / 0 | 100 |
+| uber-go/zap `4892335` validate Level before opening sinks (#1589) | fix | 0 | 2 / 0 / 0 | 40 |
+| uber-go/zap `11a750e` chore(internal/exit): remove deprecated function (#1137) | removal under `internal/` | 0 | 2 / 1 / 1 | 18 |
+| labstack/echo `07b3c4a` clamp remaining tokens with max | refactor | 0 | 1 / 0 / 0 | 13 |
+| stretchr/testify `b50b016` suite.Run: simplify running of Setup/TeardownSuite (#1769) | refactor | 0 | 1 / 0 / 0 | 6 |
+| stretchr/testify `1ee798c` Remove canConvert because Go 1.16 is dropped | cleanup, 5 files | 0 | 6 / 11 / 0 | 76 |
+
+Notes:
+
+- **zap `11a750e`** deletes the exported function `Exit` from `internal/exit`. The diff reports it as `BreakingApi` (exported from its package), and the package API rule demotes it to `Structural` with "(not part of the package API)": Go forbids imports of `internal/` from outside the module.
+- **cobra `117698a`** turns three unexported package-level `var`s into `const`s. That is a module-level `Behavioral` change, not an API change, as expected.
+- **gin `e3118cc`** rewrites `for i := 0; i < n; i++` loops as `for i := range n`. The two loops do the same thing, but this is not a formatter rewrite, so the changes are `Behavioral`. That is noise for a reviewer, not a false `BreakingApi`.
+
+### Intentional breaking changes (controls)
+
+| Pull request | Expected | `BreakingApi` findings |
+| :--- | :--- | :--- |
+| uber-go/zap `7db06bc` zapslog: rename Option to HandlerOption (#1411) | an exported type renamed, with no alias | `Option` renamed to `HandlerOption`, and the five functions that take or return it (`NewHandler`, `WithName`, `WithCaller`, `WithCallerSkip`, `AddStacktraceAt`) ✔ |
+| spf13/cobra `0960ff7` Rename IsHelpCommand to IsAdditionalHelpTopicCommand (#398) | an exported method renamed | `Command.IsHelpCommand` renamed ✔ |
+| spf13/cobra `b84ef40` Rename BashCompDirectives to ShellCompDirectives (#1082) | an exported type renamed, with no alias | `BashCompDirective` deleted, the `Command` struct field that used it, and `Command.RegisterFlagCompletionFunc`'s parameter type ✔ |
+| sirupsen/logrus `897f3dd` Rename LogrusLogger interface to FieldLogger | an exported interface renamed | `LogrusLogger` renamed to `FieldLogger` ✔ |
+
+For each control, the head commit was searched for the old name: none of them keeps an alias, so every finding is a real break.
+
 ## Result
 
 | | Findings | False positives |
 | :--- | :---: | :---: |
-| First run (12 ordinary pull requests) | 8 | 8 (100%) |
-| Final run (all 16 pull requests) | 5 | 0 (0%) |
+| First run (12 ordinary TS/JS and Python pull requests) | 8 | 8 (100%) |
+| Final run (all 16 TS/JS and Python pull requests) | 5 | 0 (0%) |
+| Go (15 ordinary pull requests and 4 controls) | 11 | 0 (0%) |
+| All 35 pull requests | 16 | 0 (0%) |
 
-All 4 intentional breaks are caught. The sample is small: 16 pull requests from 8 projects. The rate measures this set, not every project.
+All 8 intentional breaks are caught. The sample is small: 35 pull requests from 15 projects. The rate measures this set, not every project.
 
 ## The rule that came out of it
 
