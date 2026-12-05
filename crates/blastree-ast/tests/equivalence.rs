@@ -356,3 +356,109 @@ fn limits_are_enforced() {
         Some(blastree_ast::ParseError::TooDeep { limit: 20 })
     );
 }
+
+/// Wraps statements into a Go function, so each case is a whole file.
+fn go_func(body: &str) -> String {
+    format!("package p\n\nfunc f() {{\n{body}\n}}\n")
+}
+
+#[test]
+fn go_equivalent_spellings() {
+    let bodies = [
+        (r#"s := "a\x62c""#, r#"s := "abc""#),
+        (r#"s := "é""#, r#"s := "é""#),
+        (r#"s := "\xc3\xa9""#, r#"s := "é""#),
+        ("s := `a\"b`", r#"s := "a\"b""#),
+        (r"r := '\x61'", "r := 'a'"),
+        (r"r := 'a'", "r := 'a'"),
+        ("n := 0x1F", "n := 31"),
+        ("n := 0o17", "n := 15"),
+        ("n := 017", "n := 15"),
+        ("n := 0b1_0000", "n := 16"),
+        ("n := 1_000", "n := 1000"),
+        ("x := 1.5e3", "x := 1500.0"),
+        ("x := 0.10", "x := .1"),
+        ("c := 1i", "c := 1.0i"),
+        ("y := (a * b) + c", "y := a*b + c"),
+        ("if (a) {\n\tg()\n}", "if a {\n\tg()\n}"),
+        ("g(a, b,\n)", "g(a, b)"),
+        ("var t (int)", "var t int"),
+        ("a(); b()", "a()\nb()"),
+        ("for ;; {\n}", "for {\n}"),
+        ("g() // note", "g()"),
+        ("var x int", "var (\n\tx int\n)"),
+    ];
+    for (a, b) in bodies {
+        assert_same(LanguageId::Go, &go_func(a), &go_func(b));
+    }
+    let files = [
+        (
+            "package p\n\nimport \"fmt\"\n",
+            "package p\n\nimport (\n\t\"fmt\"\n)\n",
+        ),
+        (
+            "package p\n\nimport (\n\t\"os\"\n\t\"fmt\"\n)\n",
+            "package p\n\nimport (\n\t\"fmt\"\n\t\"os\"\n)\n",
+        ),
+        (
+            "package p\n\nconst a = 1\n",
+            "package p\n\nconst (\n\ta = 1\n)\n",
+        ),
+        (
+            "package p\n\ntype T struct{ A, B int }\n",
+            "package p\n\ntype T struct {\n\tA, B int\n}\n",
+        ),
+    ];
+    for (a, b) in files {
+        assert_same(LanguageId::Go, a, b);
+    }
+}
+
+#[test]
+fn gofmt_style_reformatting_is_invisible() {
+    let before = "package p\nimport \"fmt\"\nfunc Total(items []Item,rate float64)(float64,error){\nvar s float64\nfor _,i:=range items{ s+=i.Price*float64(i.Qty) }\nif s<0 { return 0,fmt.Errorf(\"negative\") }\nreturn s*(1+rate),nil\n}\n";
+    let after = "package p\n\nimport \"fmt\"\n\nfunc Total(items []Item, rate float64) (float64, error) {\n\tvar s float64\n\tfor _, i := range items {\n\t\ts += i.Price * float64(i.Qty)\n\t}\n\tif s < 0 {\n\t\treturn 0, fmt.Errorf(\"negative\")\n\t}\n\treturn s * (1 + rate), nil\n}\n";
+    assert_same(LanguageId::Go, before, after);
+}
+
+#[test]
+fn go_different_meanings() {
+    let bodies = [
+        ("x := 1", "x := 1.0"),
+        ("x := 2", "x := 2i"),
+        ("x := 97", "x := 'a'"),
+        ("x := 1", r#"x := "1""#),
+        ("x := 0.1", "x := 0.10000000000000000001"),
+        ("y := (a + b) * c", "y := a + b*c"),
+        ("x := a[1:]", "x := a[:1]"),
+        ("x = 1", "x := 1"),
+        ("var x []int", "var x [2]int"),
+        ("p := &T{}", "p := T{}"),
+        ("go g()", "defer g()"),
+    ];
+    for (a, b) in bodies {
+        assert_differ(LanguageId::Go, &go_func(a), &go_func(b));
+    }
+    let files = [
+        (
+            "package p\n\nfunc F(a int, b string) {}\n",
+            "package p\n\nfunc F(b string, a int) {}\n",
+        ),
+        (
+            "package p\n\ntype T struct {\n\tA int `json:\"a\"`\n}\n",
+            "package p\n\ntype T struct {\n\tA int `json:\"b\"`\n}\n",
+        ),
+        (
+            "package p\n\nimport \"fmt\"\n",
+            "package p\n\nimport _ \"fmt\"\n",
+        ),
+        ("package p\n\ntype A = B\n", "package p\n\ntype A B\n"),
+        (
+            "package p\n\nfunc (t T) M() {}\n",
+            "package p\n\nfunc (t *T) M() {}\n",
+        ),
+    ];
+    for (a, b) in files {
+        assert_differ(LanguageId::Go, a, b);
+    }
+}

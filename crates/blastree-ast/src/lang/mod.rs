@@ -1,6 +1,7 @@
 //! Language adapters (SPEC §5.4).
 
 mod ecmascript;
+mod go;
 mod python;
 
 use tree_sitter::Node;
@@ -104,6 +105,7 @@ pub fn adapter_for(language: LanguageId) -> &'static dyn LanguageAdapter {
         LanguageId::Tsx => &ecmascript::TSX,
         LanguageId::JavaScript => &ecmascript::JAVASCRIPT,
         LanguageId::Python => &python::PYTHON,
+        LanguageId::Go => &go::GO,
     }
 }
 
@@ -158,8 +160,6 @@ pub(crate) fn disambiguate(defs: &mut [SymbolDef]) {
     }
 }
 
-/// Source text of a node with formatting removed: whitespace is dropped,
-/// except one space between two word characters (`keyof T`, `typeof x`).
 /// Hash of a type: of the type inside a TS `type_annotation` (whose `:`
 /// differs between positions), else of the node itself.
 pub(crate) fn type_hash(arena: &AstArena, id: NodeId) -> Hash32 {
@@ -171,6 +171,8 @@ pub(crate) fn type_hash(arena: &AstArena, id: NodeId) -> Hash32 {
     arena.node(inner).subtree_hash
 }
 
+/// Source text of a node with formatting removed: whitespace is dropped,
+/// except one space between two word characters (`keyof T`, `typeof x`).
 pub(crate) fn compact_text(arena: &AstArena, id: NodeId) -> String {
     let is_word = |c: char| c.is_alphanumeric() || c == '_' || c == '$';
     let mut out = String::new();

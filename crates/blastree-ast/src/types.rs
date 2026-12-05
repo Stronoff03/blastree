@@ -53,6 +53,7 @@ pub enum LanguageId {
     Tsx,
     JavaScript,
     Python,
+    Go,
 }
 
 impl LanguageId {
@@ -63,12 +64,13 @@ impl LanguageId {
             Self::Tsx => "tsx",
             Self::JavaScript => "javascript",
             Self::Python => "python",
+            Self::Go => "go",
         }
     }
 
     /// True for TypeScript, TSX and JavaScript, which share node kinds.
     pub fn is_ecmascript(self) -> bool {
-        !matches!(self, Self::Python)
+        matches!(self, Self::TypeScript | Self::Tsx | Self::JavaScript)
     }
 }
 

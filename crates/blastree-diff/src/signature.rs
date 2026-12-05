@@ -24,10 +24,12 @@ pub(crate) fn breaking_changes(
             "is no longer a generator".to_string()
         });
     }
-    if language == LanguageId::Python {
-        python(old, new, &mut out);
-    } else {
-        ecmascript(old, new, &mut out);
+    match language {
+        LanguageId::Python => python(old, new, &mut out),
+        LanguageId::Go => go(old, new, &mut out),
+        LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => {
+            ecmascript(old, new, &mut out);
+        }
     }
     out
 }
@@ -192,6 +194,70 @@ fn python(old: &Signature, new: &Signature, out: &mut Vec<String>) {
     }
 }
 
+/// Go: arguments bind by position only and nothing is optional, so names
+/// do not matter; every added, removed or retyped parameter breaks callers.
+/// A final `...T` may be added (calls keep compiling) but not removed.
+fn go(old: &Signature, new: &Signature, out: &mut Vec<String>) {
+    fn label(p: &Param, index: usize) -> String {
+        if p.name.is_empty() {
+            format!("parameter {}", index + 1)
+        } else {
+            format!("parameter `{}`", p.name)
+        }
+    }
+    fn split(s: &Signature) -> (Vec<&Param>, Option<&Param>) {
+        (
+            s.params
+                .iter()
+                .filter(|p| p.kind != ParamKind::Rest)
+                .collect(),
+            s.params.iter().find(|p| p.kind == ParamKind::Rest),
+        )
+    }
+    let ((old_fixed, old_rest), (new_fixed, new_rest)) = (split(old), split(new));
+    for i in 0..old_fixed.len().max(new_fixed.len()) {
+        match (old_fixed.get(i), new_fixed.get(i)) {
+            (Some(o), Some(n)) => {
+                if let Some((a, b)) =
+                    type_changed((&o.type_text, o.type_hash), (&n.type_text, n.type_hash))
+                {
+                    out.push(format!(
+                        "type of {} changed from `{a}` to `{b}`",
+                        label(n, i)
+                    ));
+                }
+            }
+            (None, Some(n)) => out.push(format!("required {} added", label(n, i))),
+            (Some(o), None) => out.push(format!("{} removed", label(o, i))),
+            (None, None) => {}
+        }
+    }
+    match (old_rest, new_rest) {
+        (Some(_), None) => out.push("variadic parameter removed".to_string()),
+        (Some(o), Some(n)) => {
+            if let Some((a, b)) =
+                type_changed((&o.type_text, o.type_hash), (&n.type_text, n.type_hash))
+            {
+                out.push(format!(
+                    "type of variadic parameter changed from `...{a}` to `...{b}`"
+                ));
+            }
+        }
+        _ => {}
+    }
+    match (&old.return_type, &new.return_type) {
+        (Some(a), None) => out.push(format!("result `{a}` removed")),
+        _ => {
+            if let Some((a, b)) = type_changed(
+                (&old.return_type, old.return_type_hash),
+                (&new.return_type, new.return_type_hash),
+            ) {
+                out.push(format!("return type changed from `{a}` to `{b}`"));
+            }
+        }
+    }
+}
+
 type TypeRef<'a> = (&'a Option<String>, Option<Hash32>);
 
 /// Both types' texts when both are given and differ. Hashes decide when both
@@ -315,5 +381,59 @@ mod tests {
             param("kw", KeywordRest, false, None),
         ]);
         assert!(breaking_changes(&more, &absorbed, py).is_empty());
+    }
+
+    #[test]
+    fn go_rules() {
+        let go = LanguageId::Go;
+        let base = sig(vec![
+            param("a", Positional, false, Some("int")),
+            param("", Positional, false, Some("string")),
+        ]);
+        // Names do not matter to Go callers.
+        let renamed = sig(vec![
+            param("x", Positional, false, Some("int")),
+            param("y", Positional, false, Some("string")),
+        ]);
+        assert!(breaking_changes(&base, &renamed, go).is_empty());
+        // Any added, removed or retyped parameter breaks.
+        let mut added = renamed.clone();
+        added
+            .params
+            .push(param("z", Positional, false, Some("bool")));
+        assert_eq!(
+            breaking_changes(&base, &added, go),
+            ["required parameter `z` added"]
+        );
+        assert_eq!(
+            breaking_changes(&base, &sig(base.params[..1].to_vec()), go),
+            ["parameter 2 removed"]
+        );
+        let retyped = sig(vec![
+            param("a", Positional, false, Some("int64")),
+            param("", Positional, false, Some("string")),
+        ]);
+        assert_eq!(
+            breaking_changes(&base, &retyped, go),
+            ["type of parameter `a` changed from `int` to `int64`"]
+        );
+        // A final variadic parameter may be added, not removed.
+        let mut variadic = base.clone();
+        variadic
+            .params
+            .push(param("opts", Rest, false, Some("Option")));
+        assert!(breaking_changes(&base, &variadic, go).is_empty());
+        assert_eq!(
+            breaking_changes(&variadic, &base, go),
+            ["variadic parameter removed"]
+        );
+        // Results: adding one keeps calls compiling, removing one does not.
+        let mut with_result = base.clone();
+        with_result.return_type = Some("error".into());
+        assert!(breaking_changes(&base, &with_result, go).is_empty());
+        assert_eq!(
+            breaking_changes(&with_result, &base, go),
+            ["result `error` removed"]
+        );
     }
 }

@@ -12,6 +12,8 @@ An AST-based semantic diff and blast radius engine. It compares pull requests no
 > - the GitHub Action (`action.yml`)
 > - a browser extension for personal use (`extension/`)
 >
+> Languages: TypeScript, TSX, JavaScript and Python; Go for the semantic diff (its call graph support is next).
+>
 > The Action and the release were tried live on a private test repository.
 >
 > Full specification: [docs/SPEC.md](docs/SPEC.md) (Turkish copy: [docs/SPEC.tr.md](docs/SPEC.tr.md))

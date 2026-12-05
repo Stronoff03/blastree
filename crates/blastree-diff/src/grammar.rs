@@ -1,5 +1,5 @@
-//! The few grammar facts the classifier needs, for the TS/TSX/JS and Python
-//! grammars. Kind and field names are tree-sitter's.
+//! The few grammar facts the classifier needs, for the TS/TSX/JS, Python
+//! and Go grammars. Kind and field names are tree-sitter's.
 
 use blastree_ast::{AstArena, NodeId};
 
@@ -11,7 +11,7 @@ pub(crate) const PARAMETERS_FIELD: &str = "parameters";
 
 /// True if `id` is an identifier that binds a local name: a parameter, a
 /// declared variable, an assignment or loop target, an `except ... as` or
-/// `with ... as` target, or a comprehension variable.
+/// `with ... as` target, a comprehension variable, or a Go `:=` target.
 pub(crate) fn is_binding_identifier(arena: &AstArena, id: NodeId) -> bool {
     let node = arena.node(id);
     if node.kind != "identifier" {
@@ -25,8 +25,15 @@ pub(crate) fn is_binding_identifier(arena: &AstArena, id: NodeId) -> bool {
         Some("pattern" | "parameter") => true,
         Some("name") => matches!(
             parent_kind,
-            "variable_declarator" | "default_parameter" | "typed_default_parameter"
+            "variable_declarator"
+                | "default_parameter"
+                | "typed_default_parameter"
+                | "parameter_declaration"
+                | "variadic_parameter_declaration"
+                | "var_spec"
+                | "const_spec"
         ),
+        None if parent_kind == "expression_list" => is_go_short_declaration(arena, parent),
         Some("left") => matches!(
             parent_kind,
             "for_in_statement"
@@ -53,19 +60,77 @@ pub(crate) fn is_binding_identifier(arena: &AstArena, id: NodeId) -> bool {
     }
 }
 
-/// `import "./polyfill"`: an import that only runs the module.
+/// The left side of a Go `:=` (`x, err := f()`, `for k, v := range m`,
+/// `case v := <-ch`, `switch t := x.(type)`), which declares its names.
+fn is_go_short_declaration(arena: &AstArena, list: NodeId) -> bool {
+    let Some(statement) = arena.parent(list) else {
+        return false;
+    };
+    match (arena.node(list).field, arena.kind(statement)) {
+        (Some("left"), "short_var_declaration") => true,
+        (Some("left"), "range_clause" | "receive_statement") => arena.has_token(statement, ":="),
+        (Some("alias"), "type_switch_statement") => true,
+        _ => false,
+    }
+}
+
+/// `import "./polyfill"` or Go `import _ "embed"`: an import that only runs
+/// the module.
 pub(crate) fn is_side_effect_import(arena: &AstArena, id: NodeId) -> bool {
-    arena.kind(id) == "import_statement"
-        && arena.child_by_field(id, "source").is_some()
-        && !arena
-            .children(id)
-            .iter()
-            .any(|&c| arena.kind(c) == "import_clause")
+    match arena.kind(id) {
+        "import_statement" => {
+            arena.child_by_field(id, "source").is_some()
+                && !arena
+                    .children(id)
+                    .iter()
+                    .any(|&c| arena.kind(c) == "import_clause")
+        }
+        "import_declaration" => {
+            let mut specs = arena
+                .subtree_range(id)
+                .filter(|&x| arena.kind(x) == "import_spec")
+                .peekable();
+            specs.peek().is_some()
+                && specs.all(|spec| {
+                    arena
+                        .child_by_field(spec, "name")
+                        .is_some_and(|n| arena.kind(n) == "blank_identifier")
+                })
+        }
+        _ => false,
+    }
 }
 
 /// `export { a } from "./m"` or `export * from "./m"`.
 pub(crate) fn is_reexport(arena: &AstArena, id: NodeId) -> bool {
     arena.kind(id) == "export_statement" && arena.child_by_field(id, "source").is_some()
+}
+
+/// The name of a member that is identified by its name rather than its
+/// position, like a definition: a Go struct field (`A, B int`, or the type
+/// name of an embedded field) or interface method. `None` for other nodes.
+pub(crate) fn member_name(arena: &AstArena, id: NodeId) -> Option<String> {
+    match arena.kind(id) {
+        "field_declaration" => {
+            let names: Vec<&str> = arena
+                .children_by_field(id, "name")
+                .filter_map(|n| arena.label(n))
+                .collect();
+            Some(if names.is_empty() {
+                arena
+                    .child_by_field(id, "type")
+                    .map(|t| arena.canonical_text(t))
+                    .unwrap_or_default()
+            } else {
+                names.join(",")
+            })
+        }
+        "method_elem" => arena
+            .child_by_field(id, "name")
+            .and_then(|n| arena.label(n))
+            .map(str::to_string),
+        _ => None,
+    }
 }
 
 /// The identifier that names a definition node, if any.

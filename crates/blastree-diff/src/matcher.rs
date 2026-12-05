@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use blastree_ast::{Hash32, NodeId};
 
 use crate::{
+    grammar,
     model::DiffOptions,
     tree::{FileView, Loc, Mapping, Ratio},
 };
@@ -259,7 +260,7 @@ impl Matcher<'_, '_> {
         let mut best: Option<(Ratio, u32, NodeId)> = None;
         let is_def = self.old.def_of(t1).is_some();
         for (&t2, &common) in &counts {
-            if !is_def && !self.same_scope(t1, t2) {
+            if !is_def && !self.same_scope(t1, t2) || !self.same_member(t1, t2) {
                 continue;
             }
             let desc2 = u64::from(self.new.size(t2) - 1);
@@ -297,6 +298,12 @@ impl Matcher<'_, '_> {
             (Some(x), Some(y)) => x.name == y.name,
             _ => false,
         }
+    }
+
+    /// Members identified by name (Go struct fields and interface methods)
+    /// match only a member of the same name; other nodes always may.
+    fn same_member(&self, a: NodeId, b: NodeId) -> bool {
+        grammar::member_name(self.old.arena, a) == grammar::member_name(self.new.arena, b)
     }
 
     /// Whether the definitions around `a` (old) and `b` (new) may be
@@ -375,7 +382,9 @@ impl Matcher<'_, '_> {
                         b.iter().map(|&y| (y, wrapped_names(self.new, y))).collect(),
                     )
                 };
-                let same = |x: NodeId, y: NodeId| self.same_def_identity(x, y) && wa[&x] == wb[&y];
+                let same = |x: NodeId, y: NodeId| {
+                    self.same_def_identity(x, y) && wa[&x] == wb[&y] && self.same_member(x, y)
+                };
                 let pairs = lcs(&a, &b, |x, y| match pass {
                     0 => self.old.hash(x) == self.new.hash(y),
                     1 => {

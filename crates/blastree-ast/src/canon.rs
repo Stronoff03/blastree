@@ -241,6 +241,164 @@ pub(crate) fn py_number(raw: &str) -> String {
     }
 }
 
+/// Decodes a Go string literal: interpreted (`"..."`) or raw (`` `...` ``).
+///
+/// Go strings are byte sequences, so `\xc3\xa9`, `é` and `é` are the
+/// same string. The result is the canonical label of the bytes when they are
+/// valid UTF-8; otherwise `None` and the caller keeps the raw text.
+pub(crate) fn go_string(raw: &str) -> Option<String> {
+    if let Some(inner) = raw.strip_prefix('`').and_then(|r| r.strip_suffix('`')) {
+        // Carriage returns are discarded from raw strings (Go spec).
+        return Some(encode_str(&inner.replace('\r', "")));
+    }
+    let inner = raw.strip_prefix('"')?.strip_suffix('"')?;
+    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match go_escape(&mut chars, '"')? {
+            GoEscape::Byte(b) => out.push(b),
+            GoEscape::Char(c) => {
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+        }
+    }
+    String::from_utf8(out).ok().map(|s| encode_str(&s))
+}
+
+/// Canonical label of a Go rune literal: its code point, so `'a'`, `'\x61'`
+/// and `'a'` are equal. The `rune:` prefix keeps it apart from `97`,
+/// which has a different default type.
+pub(crate) fn go_rune(raw: &str) -> Option<String> {
+    let inner = raw.strip_prefix('\'')?.strip_suffix('\'')?;
+    let mut chars = inner.chars().peekable();
+    let value = match chars.next()? {
+        '\\' => match go_escape(&mut chars, '\'')? {
+            GoEscape::Byte(b) => u32::from(b),
+            GoEscape::Char(c) => c as u32,
+        },
+        c => c as u32,
+    };
+    chars.next().is_none().then(|| format!("rune:{value}"))
+}
+
+enum GoEscape {
+    /// `\x..` and octal escapes denote single bytes.
+    Byte(u8),
+    Char(char),
+}
+
+/// Decodes one escape after the backslash. `quote` is the only quote that
+/// may be escaped (`"` in strings, `'` in runes).
+fn go_escape(
+    chars: &mut std::iter::Peekable<std::str::Chars<'_>>,
+    quote: char,
+) -> Option<GoEscape> {
+    let hex = |chars: &mut std::iter::Peekable<std::str::Chars<'_>>, n: usize| {
+        let digits: String = chars.by_ref().take(n).collect();
+        (digits.len() == n)
+            .then(|| u32::from_str_radix(&digits, 16).ok())
+            .flatten()
+    };
+    Some(match chars.next()? {
+        'a' => GoEscape::Char('\u{7}'),
+        'b' => GoEscape::Char('\u{8}'),
+        'f' => GoEscape::Char('\u{c}'),
+        'n' => GoEscape::Char('\n'),
+        'r' => GoEscape::Char('\r'),
+        't' => GoEscape::Char('\t'),
+        'v' => GoEscape::Char('\u{b}'),
+        '\\' => GoEscape::Char('\\'),
+        c if c == quote => GoEscape::Char(c),
+        'x' => GoEscape::Byte(u8::try_from(hex(chars, 2)?).ok()?),
+        'u' => GoEscape::Char(char::from_u32(hex(chars, 4)?)?),
+        'U' => GoEscape::Char(char::from_u32(hex(chars, 8)?)?),
+        first @ '0'..='7' => {
+            let rest: String = chars.by_ref().take(2).collect();
+            let digits = format!("{first}{rest}");
+            if digits.len() != 3 {
+                return None;
+            }
+            GoEscape::Byte(u8::try_from(u32::from_str_radix(&digits, 8).ok()?).ok()?)
+        }
+        _ => return None,
+    })
+}
+
+/// Canonical label of a Go numeric literal (`int_literal`, `float_literal`
+/// or `imaginary_literal`, given as `kind`).
+///
+/// Go constants are exact, so floats are not rounded to `f64`: the label is
+/// the exact decimal value (`1.5e3` and `1500.0` are `float:15e2`). Integers
+/// with a leading `0` are octal. The prefix keeps `1` (an `int`) and `1.0`
+/// (a `float64`) apart.
+pub(crate) fn go_number(kind: &str, raw: &str) -> String {
+    let lower = strip_underscores(raw).to_ascii_lowercase();
+    match kind {
+        "imaginary_literal" => {
+            let body = lower.strip_suffix('i').unwrap_or(&lower);
+            // `0123i` is decimal for backward compatibility (Go spec).
+            let value =
+                if body.starts_with("0x") || body.starts_with("0o") || body.starts_with("0b") {
+                    parse_radix_prefixed(body).map(|v| v.to_string())
+                } else {
+                    exact_decimal(body)
+                };
+            format!("imag:{}", value.unwrap_or_else(|| body.to_string()))
+        }
+        "float_literal" => {
+            let value = (!lower.starts_with("0x"))
+                .then(|| exact_decimal(&lower))
+                .flatten();
+            format!("float:{}", value.unwrap_or(lower))
+        }
+        _ => {
+            let value = if lower.len() > 1
+                && lower.starts_with('0')
+                && lower.bytes().all(|b| b.is_ascii_digit())
+            {
+                u128::from_str_radix(&lower[1..], 8).ok()
+            } else {
+                parse_int(&lower)
+            };
+            match value {
+                Some(value) => format!("int:{value}"),
+                None => format!("int:{lower}"),
+            }
+        }
+    }
+}
+
+/// Exact canonical form of a decimal number `digits[.digits][e[+-]digits]`:
+/// significant digits and a power of ten (`15e2`), or `0`.
+fn exact_decimal(lower: &str) -> Option<String> {
+    let (mantissa, exponent) = match lower.split_once('e') {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (lower, 0),
+    };
+    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if !(int_part.bytes().all(|b| b.is_ascii_digit())
+        && frac_part.bytes().all(|b| b.is_ascii_digit()))
+        || int_part.len() + frac_part.len() == 0
+    {
+        return None;
+    }
+    let digits = format!("{int_part}{frac_part}");
+    let mut exponent = exponent.checked_sub(i64::try_from(frac_part.len()).ok()?)?;
+    let digits = digits.trim_start_matches('0');
+    let trimmed = digits.trim_end_matches('0');
+    if trimmed.is_empty() {
+        return Some("0".to_string());
+    }
+    exponent = exponent.checked_add(i64::try_from(digits.len() - trimmed.len()).ok()?)?;
+    Some(format!("{trimmed}e{exponent}"))
+}
+
 /// Applies the JSX whitespace rules: lines are trimmed at line breaks,
 /// whitespace-only lines are removed and the rest joined with one space.
 /// An empty result means the text node carries no content.
@@ -389,5 +547,31 @@ mod tests {
     #[test]
     fn encoding_escapes_control_characters() {
         assert_eq!(encode_str("a\"b\\c\n"), r#""a\"b\\c\u{a}""#);
+    }
+
+    #[test]
+    fn go_numbers_are_exact() {
+        assert_eq!(go_number("float_literal", "1.5e3"), "float:15e2");
+        assert_eq!(go_number("float_literal", "1500."), "float:15e2");
+        assert_eq!(go_number("float_literal", "0.0"), "float:0");
+        assert_eq!(go_number("float_literal", ".25E-1"), "float:25e-3");
+        assert_eq!(go_number("float_literal", "0x1p-2"), "float:0x1p-2");
+        assert_eq!(go_number("int_literal", "0"), "int:0");
+        assert_eq!(go_number("int_literal", "0755"), "int:493");
+        assert_eq!(go_number("int_literal", "0O755"), "int:493");
+        assert_eq!(go_number("imaginary_literal", "0123i"), "imag:123e0");
+        assert_eq!(go_number("imaginary_literal", "0x10i"), "imag:16");
+    }
+
+    #[test]
+    fn go_strings_and_runes() {
+        assert_eq!(go_string(r#""\101\x42C""#).as_deref(), Some("\"ABC\""));
+        assert_eq!(go_string("`a\r\nb`").as_deref(), Some("\"a\\u{a}b\""));
+        // Invalid UTF-8 bytes and unknown escapes keep the raw text.
+        assert_eq!(go_string(r#""\xff""#), None);
+        assert_eq!(go_string(r#""\q""#), None);
+        assert_eq!(go_rune(r"'\''").as_deref(), Some("rune:39"));
+        assert_eq!(go_rune(r"'\377'").as_deref(), Some("rune:255"));
+        assert_eq!(go_rune("'ab'"), None);
     }
 }

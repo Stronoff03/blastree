@@ -35,6 +35,7 @@ const DEFAULT_TEST_PATTERNS: &[&str] = &[
     "**/*_test.py",
     "**/tests/**",
     "**/conftest.py",
+    "**/*_test.go",
 ];
 
 /// Build output directories whose sources usually live in `src/`.
@@ -894,10 +895,16 @@ mod tests {
             "pkg/test_pricing.py",
             "pkg/pricing_test.py",
             "conftest.py",
+            "pricing/pricing_test.go",
         ] {
             assert!(set.is_match(path), "{path}");
         }
-        for path in ["src/tax.ts", "src/testing.py", "src/contest.py"] {
+        for path in [
+            "src/tax.ts",
+            "src/testing.py",
+            "src/contest.py",
+            "pricing/testing.go",
+        ] {
             assert!(!set.is_match(path), "{path}");
         }
     }

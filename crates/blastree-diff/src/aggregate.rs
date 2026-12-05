@@ -3,11 +3,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use blastree_ast::{MODULE_SYMBOL, NodeId, ReferenceKind, SemanticRole, Span, SymbolDef};
+use blastree_ast::{
+    LanguageId, MODULE_SYMBOL, NodeId, ReferenceKind, SemanticRole, Span, SymbolDef,
+};
 
 use crate::{
     actions::NodeAction,
-    grammar,
+    go, grammar,
     model::{
         ChangeCategory, DiffOptions, EditAction, Evidence, EvidenceKind, LineRange, SemanticChange,
     },
@@ -16,7 +18,7 @@ use crate::{
 };
 
 /// Parents whose children are statements or members.
-const BLOCK_KINDS: [&str; 7] = [
+const BLOCK_KINDS: [&str; 9] = [
     "statement_block",
     "block",
     "program",
@@ -24,6 +26,9 @@ const BLOCK_KINDS: [&str; 7] = [
     "class_body",
     "switch_case",
     "switch_default",
+    // Go: statements sit in a `statement_list` inside a block or case.
+    "statement_list",
+    "source_file",
 ];
 
 /// Line ranges of one side of each file pair, with a level: 1 structural,
@@ -497,9 +502,22 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         let mut evidence = std::mem::take(&mut self.units[unit].evidence);
         let own_moved = self.units[unit].own_moved;
 
+        // Go structs and interfaces: decided member by member.
+        if ov.arena.language == LanguageId::Go
+            && matches!(
+                od.role,
+                SemanticRole::ClassOrStructDef | SemanticRole::InterfaceOrTraitDef
+            )
+        {
+            let sealed = od.role == SemanticRole::InterfaceOrTraitDef
+                && go::has_unexported_method(nv.arena, nd.node);
+            for e in &mut evidence {
+                e.category = self.go_member_category(e, od, sealed);
+            }
+        }
         // Types have no runtime behavior; removing or changing a member of an
         // exported interface or type breaks its users.
-        if matches!(
+        else if matches!(
             od.role,
             SemanticRole::InterfaceOrTraitDef | SemanticRole::TypeAliasDef
         ) {
@@ -612,6 +630,34 @@ impl<'s, 'a> Aggregator<'s, 'a> {
             evidence_truncated: truncated,
             summary,
         })
+    }
+
+    /// Category of a change to a member of a Go struct or interface `def`
+    /// (SPEC §6.7). Removing or changing an exported member of an exported
+    /// type breaks its users; so does adding a method to an exported
+    /// interface that outside code can implement (not `sealed`). Field tags
+    /// change behavior; anything else is structural.
+    fn go_member_category(&self, e: &RawEvidence, def: &SymbolDef, sealed: bool) -> ChangeCategory {
+        use ChangeCategory::*;
+        let (loc, view) = match (e.act, e.old, e.new) {
+            (Act::Inserted, _, Some(l)) | (_, None, Some(l)) => (l, self.new_view(l.file)),
+            (_, Some(l), _) => (l, self.old_view(l.file)),
+            _ => return e.category,
+        };
+        let member = go::member(view.arena, loc.node);
+        if member.is_some_and(|m| go::in_tag(view.arena, loc.node, m)) {
+            return Behavioral;
+        }
+        if !def.is_exported {
+            return Structural;
+        }
+        let visible = member.is_none_or(|m| go::member_is_exported(view.arena, m));
+        let is_interface = def.role == SemanticRole::InterfaceOrTraitDef;
+        match e.act {
+            Act::Deleted | Act::Updated if visible => BreakingApi,
+            Act::Inserted if is_interface && visible && !sealed => BreakingApi,
+            _ => Structural,
+        }
     }
 
     fn deleted_change(
@@ -1138,10 +1184,11 @@ fn snippet(view: &FileView<'_>, id: NodeId) -> String {
     }
 }
 
-fn noun(role: SemanticRole) -> &'static str {
+fn noun(role: SemanticRole, language: LanguageId) -> &'static str {
     match role {
         SemanticRole::FunctionDef => "function",
         SemanticRole::MethodDef => "method",
+        SemanticRole::ClassOrStructDef if language == LanguageId::Go => "struct",
         SemanticRole::ClassOrStructDef => "class",
         SemanticRole::InterfaceOrTraitDef => "interface",
         SemanticRole::TypeAliasDef => "type",
@@ -1159,7 +1206,7 @@ fn summary(
     old_view: &FileView<'_>,
     new_view: &FileView<'_>,
 ) -> String {
-    let noun = noun(role);
+    let noun = noun(role, new_view.arena.language);
     let name = new
         .or(old)
         .map_or(MODULE_SYMBOL, |d| d.qualified_name.as_str());

@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use blastree_ast::{
-    ImportedName, MODULE_SYMBOL, ParsedFile, ReferenceKind, SemanticRole, SymbolDef,
+    ImportedName, LanguageId, MODULE_SYMBOL, ParsedFile, ReferenceKind, SemanticRole, SymbolDef,
 };
 
 use crate::{
@@ -47,7 +47,7 @@ pub(crate) struct FileIndex<'a> {
 
 impl<'a> FileIndex<'a> {
     pub(crate) fn new(parsed: &'a ParsedFile) -> Self {
-        let is_python = !parsed.arena.language.is_ecmascript();
+        let is_python = parsed.arena.language == LanguageId::Python;
         let mut defs = HashMap::new();
         let mut exports = HashMap::new();
         for def in &parsed.definitions {

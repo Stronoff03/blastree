@@ -662,3 +662,227 @@ fn reports_serialize_to_json() {
     let json = serde_json::to_string(&file.references).unwrap();
     assert!(json.contains(r#""type":"import""#), "{json}");
 }
+
+const GO: &str = r#"package main
+
+import (
+	"fmt"
+	"net/http"
+	yaml "gopkg.in/yaml.v3"
+	_ "embed"
+	. "strings"
+	"github.com/acme/kit/v2"
+)
+
+type Client struct {
+	Timeout int
+	inner   *http.Client
+	Base
+	*kit.Logger
+}
+
+type Doer interface {
+	Do(req *http.Request) (*http.Response, error)
+	fmt.Stringer
+}
+
+type ID string
+
+type Pair = [2]int
+
+type (
+	list[T any] struct{ items []T }
+	Handler     func(http.ResponseWriter, *http.Request)
+)
+
+func New(timeout int, base Base, opts ...string) (c *Client, err error) {
+	c = &Client{Timeout: timeout, Base: base}
+	return c, nil
+}
+
+func (c *Client) Do(req *http.Request) error {
+	defer c.close()
+	resp, err := c.inner.Do(req)
+	_ = resp
+	return fmt.Errorf("wrap: %w", err)
+}
+
+func (c Client) close() {}
+
+func (l *list[T]) Len() int { return len(l.items) }
+
+func helper(int, string) {}
+
+func init() {}
+
+func init() {}
+
+func main() {
+	http.HandleFunc("/users", listUsers)
+	mux.HandleFunc("GET /users/{id}", func(w http.ResponseWriter, r *http.Request) {})
+	r.GET("/health", health)
+	cache.Get("key", fallback)
+	cron.AddFunc("@every 1m", nightly)
+	yaml.Unmarshal(nil, New)
+	kit.Run(ToUpper("x"))
+}
+"#;
+
+#[test]
+fn go_definitions_and_exports() {
+    let file = parse(LanguageId::Go, GO);
+    assert_eq!(
+        def_names(&file),
+        [
+            "Client",
+            "Doer",
+            "ID",
+            "Pair",
+            "list",
+            "Handler",
+            "New",
+            "Client.Do",
+            "Client.close",
+            "list.Len",
+            "helper",
+            "init",
+            "init#2",
+            "main"
+        ]
+    );
+    assert_eq!(def(&file, "Client").role, SemanticRole::ClassOrStructDef);
+    assert_eq!(def(&file, "Doer").role, SemanticRole::InterfaceOrTraitDef);
+    assert_eq!(def(&file, "ID").role, SemanticRole::TypeAliasDef);
+    assert_eq!(def(&file, "Pair").role, SemanticRole::TypeAliasDef);
+    assert_eq!(def(&file, "Handler").role, SemanticRole::TypeAliasDef);
+    assert_eq!(def(&file, "Client.Do").role, SemanticRole::MethodDef);
+    assert_eq!(def(&file, "Client.Do").name, "Do");
+    // Upper-case names are exported; a method also needs an exported
+    // receiver type.
+    assert_eq!(
+        exported(&file),
+        [
+            "Client",
+            "Doer",
+            "ID",
+            "Pair",
+            "Handler",
+            "New",
+            "Client.Do"
+        ]
+    );
+}
+
+#[test]
+fn go_signatures() {
+    let file = parse(LanguageId::Go, GO);
+    let sig = def(&file, "New").signature.clone().unwrap();
+    let shape: Vec<_> = sig
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.type_text.as_deref()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("timeout", ParamKind::Positional, Some("int")),
+            ("base", ParamKind::Positional, Some("Base")),
+            ("opts", ParamKind::Rest, Some("string")),
+        ]
+    );
+    assert_eq!(sig.return_type.as_deref(), Some("(*Client, error)"));
+    // Result names do not matter: `(c *Client, err error)` is `(*Client, error)`.
+    let unnamed = parse(
+        LanguageId::Go,
+        "package p\n\nfunc New(timeout int, base Base, opts ...string) (*Client, error) {}\n",
+    );
+    assert_eq!(
+        unnamed.definitions[0]
+            .signature
+            .as_ref()
+            .unwrap()
+            .return_type_hash,
+        sig.return_type_hash
+    );
+    // Unnamed parameters get an empty name, one per type.
+    let helper = def(&file, "helper").signature.clone().unwrap();
+    assert_eq!(helper.params.len(), 2);
+    assert!(helper.params.iter().all(|p| p.name.is_empty()));
+    // No `async` or generators in Go.
+    assert!(!sig.is_async && !sig.is_generator);
+}
+
+#[test]
+fn go_references() {
+    let file = parse(LanguageId::Go, GO);
+    let imports: Vec<_> = file
+        .references
+        .iter()
+        .filter_map(|r| match &r.kind {
+            ReferenceKind::Import {
+                module,
+                imported,
+                local,
+            } => Some((module.as_str(), imported.clone(), local.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        imports,
+        [
+            ("fmt", ImportedName::Namespace, "fmt"),
+            ("net/http", ImportedName::Namespace, "http"),
+            ("gopkg.in/yaml.v3", ImportedName::Namespace, "yaml"),
+            ("embed", ImportedName::SideEffect, ""),
+            ("strings", ImportedName::Namespace, "*"),
+            ("github.com/acme/kit/v2", ImportedName::Namespace, "kit"),
+        ]
+    );
+    let has = |from: &str, target: &str, kind: &ReferenceKind| {
+        file.references
+            .iter()
+            .any(|r| r.from_symbol == from && r.target == target && &r.kind == kind)
+    };
+    let call = |q: Option<&str>| ReferenceKind::Call {
+        qualifier: q.map(Into::into),
+    };
+    assert!(has("Client.Do", "close", &call(Some("c"))));
+    assert!(has("Client.Do", "Do", &call(Some("c.inner"))));
+    assert!(has("Client.Do", "Errorf", &call(Some("fmt"))));
+    assert!(has("main", "ToUpper", &call(None)));
+    assert!(has(
+        "New",
+        "Client",
+        &ReferenceKind::New { qualifier: None }
+    ));
+    // Embedded fields and interfaces are like base classes.
+    assert!(has("Client", "Base", &ReferenceKind::Extends));
+    assert!(has("Client", "Logger", &ReferenceKind::Extends));
+    assert!(has("Doer", "Stringer", &ReferenceKind::Extends));
+    // Functions passed as values.
+    assert!(has("main", "listUsers", &ReferenceKind::ValueRef));
+    assert!(has("main", "New", &ReferenceKind::ValueRef));
+}
+
+#[test]
+fn go_entry_points() {
+    let file = parse(LanguageId::Go, GO);
+    let hints: Vec<_> = file
+        .entry_points
+        .iter()
+        .map(|h| (h.kind, h.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            (EntryPointKind::Main, "main"),
+            (EntryPointKind::HttpRoute, "listUsers"),
+            (EntryPointKind::HttpRoute, "main"),
+            (EntryPointKind::HttpRoute, "health"),
+            (EntryPointKind::ScheduledJob, "nightly"),
+        ]
+    );
+    // `main` is an entry point only in package main.
+    let library = parse(LanguageId::Go, "package lib\n\nfunc main() {}\n");
+    assert!(library.entry_points.is_empty());
+}

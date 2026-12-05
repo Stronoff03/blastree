@@ -1,0 +1,41 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+breaking_api updated `Options` in client.go [L9-14 -> L9-14] exported #35210f63cab38c9d
+    Changed struct `Options`
+    - statement_deleted (breaking_api) 11 -> -: removed `Retries int `json:"retries"``
+    - literal_changed (behavioral) 12 -> 11: ``json:"name"`` -> ``json:"display_name"``
+    - type_annotation_changed (structural) 13 -> 12: `bool` -> `int`
+    - statement_inserted (structural) - -> 13: added `Proxy string`
+breaking_api updated `Doer` in client.go [L16-18 -> L16-19] exported #961d5c7a7686ee77
+    Changed interface `Doer`
+    - statement_inserted (breaking_api) - -> 18: added `Close() error`
+structural updated `sealed` in client.go [L20-23 -> L21-25] #869af623619fbe1b
+    Changed interface `sealed`
+    - statement_inserted (structural) - -> 23: added `Stop()`
+breaking_api updated `New` in client.go [L29-31 -> L31-33] exported #68738e150cd9212c
+    Changed function `New`
+    - type_annotation_changed (structural) - -> 31: added `(*Client, error)`
+    - signature_changed (breaking_api) 29 -> 31: return type changed from `*Client` to `(*Client, error)`
+    - local_rename (structural) 29 -> 31: `name` -> `label`
+    - literal_changed (behavioral) - -> 32: added `nil`
+breaking_api updated `Client.Get` in client.go [L33-38 -> L35-40] exported #4706cbd6b1552eff
+    Changed method `Client.Get`
+    - signature_changed (breaking_api) 33 -> 35: type of parameter `timeout` changed from `int` to `int64`
+    - type_annotation_changed (structural) 33 -> 35: `int` -> `int64`
+    - operator_changed (behavioral) 34 -> 36: `>` -> `>=`
+breaking_api deleted `Client.Close` in client.go [L40-40 -> -] exported #6a740e682d24b684
+    Removed method `Client.Close`
+    - export_removed (breaking_api) 40 -> -: exported `Client.Close` deleted
+structural updated `Rename` in client.go [L42-44 -> L42-44] exported #2f1794b2507dea89
+    Changed function `Rename`
+    - local_rename (structural) 42 -> 42: `value` -> `text`
+    - local_rename (structural) 43 -> 43: `value` -> `text`
+cosmetic updated `Format` in client.go [L46-48 -> L46-48] exported #4c09c2a35c022d5b
+    Reformatted function `Format` (no semantic change)
+structural deleted `cleanup` in client.go [L50-50 -> -] #d76250402c293050
+    Removed function `cleanup`
+--- lines ---
+client.go: semantic 8, structural 13, cosmetic 7
+total: 28 changed, noise 71%

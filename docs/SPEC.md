@@ -659,13 +659,13 @@ In JSON, enum values are written in `snake_case` (e.g. `"category": "breaking_ap
 For each changed file, in order:
 
 1. **Exclusion (by path):** the default list plus `analysis.exclude`:
-   - Lock files: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `uv.lock`
+   - Lock files: `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `Cargo.lock`, `poetry.lock`, `Pipfile.lock`, `uv.lock`, `go.sum`
    - Generated or minified: `*.min.js`, `*.min.css`, `*.map`, `*.pb.go`, `*_pb2.py`, `*_pb2_grpc.py`
    - Directories: `node_modules/`, `dist/`, `build/`, `vendor/`, `.venv/`, `__generated__/`
    - Paths marked `linguist-generated` or `linguist-vendored` in `.gitattributes`
 2. **Size:** `> analysis.max_file_bytes` (1 MiB by default) → `too_large`.
 3. **Binary:** a NUL byte in the first 8000 bytes → `binary` (the same rule as git).
-4. **Generated content:** an `@generated` marker in the first 5 lines → `excluded`.
+4. **Generated content:** an `@generated` marker in the first 5 lines, or Go's `// Code generated ... DO NOT EDIT.` line before the package clause (looked for in the first 200 lines, since license headers come first) → `excluded`.
 5. **Encoding:** a leading UTF-8 BOM is dropped; invalid UTF-8 → `non_utf8`.
 6. **Language (by extension):**
 
@@ -675,6 +675,7 @@ For each changed file, in order:
 | `.tsx` | `tree-sitter-typescript` → `LANGUAGE_TSX` |
 | `.js`, `.jsx`, `.mjs`, `.cjs` | `tree-sitter-javascript` |
 | `.py`, `.pyi` | `tree-sitter-python` |
+| `.go` | `tree-sitter-go` |
 
 Anything else → `unsupported_language`. Files turned away by these steps are not silently skipped; the report lists them, with line statistics, in its "not analyzed on the AST" section.
 
@@ -697,7 +698,7 @@ The IR is built by a pre-order walk over the tree-sitter tree. `LanguageAdapter:
 - **Operators and keywords are kept** (`+`, `===`, `!`, `?.`, `async`, `static`, `await`...): they carry meaning.
 
 **c) `Unwrap` — redundant grouping parentheses**
-- `parenthesized_expression` is always replaced by its single child. **No precedence analysis is needed**, because the shape of the tree already encodes precedence: `(a + b) * c` and `a + b * c` produce different shapes, while `(a * b) + c` and `a * b + c` produce the same one.
+- `parenthesized_expression` (and Go's `parenthesized_type`) is always replaced by its single child. **No precedence analysis is needed**, because the shape of the tree already encodes precedence: `(a + b) * c` and `a + b * c` produce different shapes, while `(a * b) + c` and `a * b + c` produce the same one.
 - **Exception (TS/JS):** the parentheses are kept when the inner expression contains an optional chain (`?.`) and the parentheses are the object of a member access or call. `(a?.b).c` and `a?.b.c` differ semantically (the short-circuit scope).
 
 **d) `Atomic` — literals reduced to a single leaf**
@@ -711,6 +712,9 @@ In tree-sitter, string literals are not leaves (they have `string_fragment`, `es
 | TS/JS number | Every JS number is an IEEE-754 `f64`, so `0x/0o/0b`, `_` separators and exponents are decoded, the value converted to `f64` and written with Rust's shortest round-trip form (`0xFF`, `255`, `2.55e2` → `255`). Legacy octal (`017`) stays raw. BigInt (`10n`) is kept apart: its digits are normalized and the `n` kept. |
 | Python string | The prefix is parsed (case-insensitive: `r`, `b`, `u`, `f`, `rb`, `br`...). `u` is meaningless and dropped; **`b` is kept** (`b'x'` is bytes, `'x'` is str). Single vs triple quotes are ignored; without `r`, escapes are decoded and the label comes from the decoded value (`r'\n'` = `'\\n'`). An f-string without interpolation is atomic like a plain string (`f'x'` = `'x'`); an f-string with interpolation is not atomic, only its quote tokens are canonicalized (`f'{a}'` = `f"{a}"`). |
 | Python number | **The type is kept:** integers (`0x`, `0o`, `0b`, `_`, letter case) are converted to decimal and labelled with an `int:` prefix (raw lowercase text without `_` on overflow); floats with the shortest `f64` form and a `float:` prefix; imaginary numbers with a `complex:` prefix. So `1` ≠ `1.0` stays true, while `1_000` = `1000` and `0xFF` = `255`. |
+| Go string (`".."`, `` `..` ``) | Go strings are byte sequences: escapes (`\n`, `\"`, `\xHH`, `\ooo`, `\uHHHH`, `\UHHHHHHHH`) are decoded to bytes, so `"\xc3\xa9"`, `"é"` and `"é"` are one string. Raw strings lose their carriage returns (Go spec), so `` `a"b` `` = `"a\"b"`. Raw text when the bytes are not valid UTF-8 or an escape is invalid. |
+| Go rune (`'a'`) | Labelled with its code point and a `rune:` prefix: `'a'` = `'\x61'` = `'a'`, but not `97` (a different default type). |
+| Go number | Go constants are exact, so floats are **not** rounded to `f64`: the label is the exact decimal value, as significant digits and a power of ten (`1.5e3` = `1500.0` → `float:15e2`; `0.1` ≠ `0.10000000000000000001`). Integers are converted to decimal with an `int:` prefix (`0x1F`, `0o37`, `037` → `int:31`: a leading `0` means octal). Imaginary numbers get an `imag:` prefix (`1i` = `1.0i`). Hexadecimal floats stay raw. |
 | Regex | Raw text. |
 
 **e) Structural equivalences (synthetic normalization)**
@@ -728,8 +732,11 @@ In tree-sitter, string literals are not leaves (they have `string_fragment`, `es
 | TS/JS stray `;` between statements: `a();;` vs `a();` | An `empty_statement` in a statement list is dropped (but not as the body of `if`, `for`...). |
 | TS leading `\|` or `&`: `type T = \| A \| B` vs `type T = A \| B` | A union or intersection type with a single member is replaced by that member. |
 | Python `class A():` vs `class A:` | An empty base class list is dropped. |
+| Go `import "a"` vs `import ("a")`; `var x int` vs `var (x int)` | A bare import or variable spec is hashed inside a synthetic `import_spec_list` / `var_spec_list`, like the grouped form. (`const` and `type` groups already have the same shape.) |
+| Go import order: `import ("os"; "fmt")` vs `import ("fmt"; "os")` | The specs of an import list are an unordered set (gofmt sorts them anyway). |
+| Go `for ;; {}` vs `for {}`; a stray `;` | An empty `for_clause` and an `empty_statement` are dropped. |
 
-> **Limit:** these rules cover the common transformations of Prettier and Black; a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier/Black output (§12).
+> **Limit:** these rules cover the common transformations of Prettier, Black and gofmt; a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier/Black output (§12); for gofmt there are equivalence tests so far, not yet a corpus.
 
 ### 6.3. Merkle Hash
 
@@ -766,6 +773,7 @@ $$\text{Dice}(u, v) = \frac{2 \cdot |\{(x, y) \in M : x \in \text{desc}(u),\ y \
 
 - The highest-scoring candidate with `Dice >= 0.5` is matched. **Extra constraint for definition nodes:** when the symbol names differ the threshold is `0.75` (rename detection; below it they count as two separate functions). The roots are always matched.
 - **Definition scope constraint for other nodes:** a node that is not a definition matches only a candidate whose innermost enclosing definition can be the partner of its own. If either enclosing definition is already matched, the two must be matched to each other. If both are unmatched, they need the same qualified name, or neither name may exist on the other side (a rename). Without this, when a function is deleted while another one gains a parameter of the same type, the deleted function's parameter `x: number` would match the new `retries: number`, and both changes would list "`x` -> `retries`".
+- **Members identified by name:** a Go struct field or interface method matches only a member with the same name (an embedded field is named after its type), in this phase and in recovery. Without this, removing `Retries` from `struct { Timeout; Retries; Name; debug }` would pair the remaining fields by position (`Retries` → `Name`, `Name` → `debug`...) instead of reporting one deleted field.
 - **Recovery:** for every matched pair `(u, v)`, the unmatched children are matched with a longest common subsequence (LCS) in three passes, in order: (1) the same `subtree_hash`, (2) the same `canonical_kind` and the same `label`, (3) the same `canonical_kind`. Without this step leaf changes such as `>` → `>=` or `foo` → `bar` would show up as a deletion plus an insertion instead of `Updated`.
   - The "same kind" rule of (3) is widened for anonymous tokens: two anonymous leaves in the same field (`operator`, `kind`...) count as compatible. `>` and `>=` are different kinds in tree-sitter; without this rule an operator change could not be `Updated`.
   - In (2) and (3), a definition node matches only a definition with the same name. Renames are detected only by the Dice threshold (`0.75`); otherwise two small functions, one added in place of the other, would wrongly become `Renamed`. Definition wrappers (§6.6) carry the names of the definitions they wrap: the `export function slugify` wrapper does not match the re-export `export { slugify } from "./strings"` or another function's `export`.
@@ -868,10 +876,15 @@ A change's category is the **maximum** over all the rules that match it.
 | An exported definition's signature changed incompatibly (§6.8) | `BreakingApi` | Red warning + annotation |
 | An exported definition moved to another file, something imports it from the old path, and there is no re-export | `BreakingApi` | Red warning + annotations on the dangling references |
 | A member was removed from an exported interface/type, a member's type changed, or an optional member became required | `BreakingApi` | Red warning |
+| Go: an exported field of an exported struct, or a method of an exported interface, was removed or changed | `BreakingApi` | Red warning |
+| Go: a method was added to an exported interface that code outside the package can implement (it has no unexported method) | `BreakingApi` | Red warning |
+| Go: a field was added to a struct; any change to an unexported member, or to a type that is not exported | `Structural` | Details section |
+| Go: a struct field tag changed (`json:"name"`) | `Behavioral` | Review-first list |
 
 **What "exported" means:**
 - **TS/JS:** `export function/class/const/interface/type`, `export default`, `export { a, b as c }` lists (resolved to definitions in the same file), `export * from` / `export { x } from` re-exports, CommonJS `module.exports = ...` / `exports.x = ...` (best effort).
 - **Python:** if the module has `__all__`, only the names it lists; otherwise the module-level names that do not start with `_`. Methods of exported classes that do not start with `_`, and dunder methods (`__init__`, `__call__`...), are public API too.
+- **Go:** names that start with an upper-case letter. A method is exported when both its name and its receiver type are (`func (c *Client) Do` is `Client.Do`). Struct fields and interface methods follow the same rule, member by member (table above). Go structs are types without behavior of their own, so a change to one is judged by its members, like an interface, not as a statement change.
 
 **Package API (with a call graph):** "exported" above is per module. Inside a package, an internal module's exports are not API: nobody outside the repository can import them, and references inside it would make the change dangling (§7.4). So after the call graph is built, a `BreakingApi` change that leaves no dangling references is demoted to `Structural` when its symbol is not package API. Its breaking evidence becomes `Structural` and is marked "(not part of the package API)". A symbol is package API unless:
 - it is in a test file (§7.6);
@@ -882,10 +895,10 @@ TS/JS code outside such a package (an application, or an entry that could not be
 
 **Local rename rule:** all `Updated` actions inside a definition change one identifier into another. The change is `Structural`, with `LocalRename` evidence, when all of these hold:
 1. The old → new name mapping is consistent and one-to-one (bijective).
-2. Every old name is bound inside the definition: a parameter; `let/const/var`; a Python assignment target, `for` target, `except ... as`, or comprehension variable.
+2. Every old name is bound inside the definition: a parameter; `let/const/var`; a Python assignment target, `for` target, `except ... as`, or comprehension variable; a Go `:=` target (including `for k, v := range`, `case v := <-ch` and `switch t := x.(type)`), `var` or `const` name.
 3. The new name is not used for another binding in the old definition.
 
-**Parameter name exception:** in TS/JS parameter names are not part of the API (`Structural`). In Python, renaming a parameter of an exported function that is not positional-only (before `/`) breaks callers that pass keyword arguments → `BreakingApi`.
+**Parameter name exception:** in TS/JS and Go parameter names are not part of the API (`Structural`). In Python, renaming a parameter of an exported function that is not positional-only (before `/`) breaks callers that pass keyword arguments → `BreakingApi`.
 
 ### 6.8. Signature Compatibility Rules (exported functions and methods)
 
@@ -905,6 +918,8 @@ TS/JS code outside such a package (an application, or an entry that could not be
 | A `Rest` / `KeywordRest` parameter added | Does not break |
 | A TS parameter renamed | Does not break |
 | Only the body changed | Does not break (may be `Behavioral` by the body) |
+
+**Go** has no optional, default or keyword parameters, and arguments bind by position only. So its rules are positional: a parameter added, removed or retyped at any position breaks (Go has no implicit conversions; types are compared by subtree hash); a renamed parameter does not. A final variadic parameter (`...T`) may be added, since calls keep compiling, but not removed or retyped. A result type is compared as the list of its types without names (`(n int, err error)` = `(int, error)`, `int` = `(int)`): changing it breaks; adding a result where there was none does not break calls; removing one does. Receiver and type parameter changes are not analyzed yet.
 
 For exported classes: deleting or renaming a public method breaks, and the rules above apply to public method and constructor signatures. Private members (`#x`, `private`, Python `_x`) are excluded.
 
@@ -987,7 +1002,7 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 - No heuristic is attempted when the name, or the first segment of the qualifier, is imported from a module outside the repository (`import axios from "axios"; axios.get()`).
 - No heuristic is attempted when a module in the repository was resolved but does not provide the name (and did not in base either).
 
-> In TS/JS and Python a function in one file cannot be called from another without being imported. `SameModule` therefore does not mean "a name match in the same folder", as in the draft, but "resolved through an indirect path". In package-scoped languages such as Go and Java (phase 2 languages), resolution within a package will also be `SameModule`.
+> In TS/JS and Python a function in one file cannot be called from another without being imported. `SameModule` therefore does not mean "a name match in the same folder", as in the draft, but "resolved through an indirect path". In package-scoped languages such as Go (Phase 7b) and Java, resolution within a package will also be `SameModule`.
 
 ### 7.4. Deleted Symbols: Ghost Nodes and Dangling References
 
@@ -1017,15 +1032,15 @@ The graph is built from the head tree, but a symbol that was deleted, renamed or
 
 ### 7.6. Entry Points and Test Files
 
-**Test file patterns (default, replaceable with `tests.patterns`):** `**/*.test.{ts,tsx,js,jsx,mjs,cjs}`, `**/*.spec.{ts,tsx,js,jsx,mjs,cjs}`, `**/__tests__/**`, `**/test_*.py`, `**/*_test.py`, `**/tests/**`, `**/conftest.py`.
+**Test file patterns (default, replaceable with `tests.patterns`):** `**/*.test.{ts,tsx,js,jsx,mjs,cjs}`, `**/*.spec.{ts,tsx,js,jsx,mjs,cjs}`, `**/__tests__/**`, `**/test_*.py`, `**/*_test.py`, `**/tests/**`, `**/conftest.py`, `**/*_test.go`.
 
 **Entry point rules:**
 
 | Kind | Default detection rule |
 | :--- | :--- |
-| `HttpRoute` | Python decorators: `@<x>.get/post/put/patch/delete/route/api_route` (Flask, FastAPI, blueprint/router). TS/JS: a handler passed as a value in a `<app\|router\|server>.<get\|post\|put\|patch\|delete\|all\|use\|route>(path, handler)` call. Next.js: `GET/POST/PUT/PATCH/DELETE` exported from `app/**/route.(ts\|js)` files; the default export of `pages/api/**`. |
-| `Main` | Python: the `<module>` of a file containing an `if __name__ == "__main__":` block; a module-level function named `main`. TS/JS: the `<module>` of `package.json` `bin` files. |
-| `ScheduledJob` | `@<x>.task`, `@shared_task`, `cron.schedule(expression, handler)`. |
+| `HttpRoute` | Python decorators: `@<x>.get/post/put/patch/delete/route/api_route` (Flask, FastAPI, blueprint/router). TS/JS: a handler passed as a value in a `<app\|router\|server>.<get\|post\|put\|patch\|delete\|all\|use\|route>(path, handler)` call. Next.js: `GET/POST/PUT/PATCH/DELETE` exported from `app/**/route.(ts\|js)` files; the default export of `pages/api/**`. Go: the last argument (a function name or literal) of a `<x>.<HandleFunc\|Handle\|GET\|Get\|POST\|Post...>(pattern, ..., handler)` call whose first argument is a string path (`"/users"`, or `"GET /users/{id}"` as in Go 1.22): `net/http`, gorilla/mux, gin, echo, chi, fiber. |
+| `Main` | Python: the `<module>` of a file containing an `if __name__ == "__main__":` block; a module-level function named `main`. TS/JS: the `<module>` of `package.json` `bin` files. Go: `func main` in `package main`. |
+| `ScheduledJob` | `@<x>.task`, `@shared_task`, `cron.schedule(expression, handler)`, Go `<x>.AddFunc(spec, handler)` (robfig/cron). |
 | `PublicPackageExport` | Exports of package entry files: `package.json` `main`/`module`/`exports` (resolved to a source file), the top-level package `__init__.py` in Python. **Not every export of every module is an entry point**; otherwise the risk score of a library would saturate at 100 on every pull request. |
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
 
@@ -1067,7 +1082,8 @@ All calculations use **integer arithmetic** (no floating-point differences acros
 ## 8. Multi-Language Support Strategy
 
 - **Phase 1 languages:** TypeScript/TSX/JavaScript (the two languages of `tree-sitter-typescript` + `tree-sitter-javascript`; one adapter family, since their node kinds are largely shared) and Python (`tree-sitter-python`).
-- **Phase 2 expansion languages:** Rust, Go, Java. In package-scoped languages (Go, Java), resolution within the same package is `SameModule`.
+- **Go** (`tree-sitter-go`, Phase 7): the parser, canonicalization and the diff rules are done; the call graph does not resolve Go packages yet (imports stay unresolved, calls inside a package are `Heuristic`). Phase 7b adds that: `go.mod` module paths, a package as a directory, and `SameModule` for calls between the files of one package.
+- **Later expansion languages:** Rust, Java. In package-scoped languages (Go, Java), resolution within the same package is `SameModule`.
 - **Tree-sitter version compatibility:** the grammar crates must lie within the ABI range supported by the core `tree-sitter` crate; versions are pinned together in the workspace, and a smoke test checks that every grammar loads.
 - **Files outside the AST:** Markdown, YAML, JSON and unsupported languages are not skipped silently; the report lists them transparently, with line statistics, in a "files not analyzed on the AST" section.
 
@@ -1075,6 +1091,8 @@ All calculations use **integer arithmetic** (no floating-point differences acros
 `function_declaration`, `generator_function_declaration`, `class_declaration` + `method_definition`, `abstract_class_declaration`, `interface_declaration`, `type_alias_declaration`, `enum_declaration`, a `variable_declarator` inside `lexical_declaration`/`variable_declaration` whose value is an `arrow_function`/`function_expression`/`class` (e.g. `export const Price = () => ...` — most React components), class fields whose value is an arrow function (`public_field_definition`/`field_definition`), `export_statement` wrappers and `export default`.
 
 **Python definition forms:** `function_definition`, `class_definition` and the `decorated_definition` wrapping them (decorators are part of the definition; a decorator change is a change of the definition and is used for entry point detection).
+
+**Go definition forms:** `function_declaration`; `method_declaration`, named `Receiver.Method` after its receiver type (`(c *Client)`, `(l *List[T])` → `Client`, `List`), although it is not nested in the type; each `type_spec` and `type_alias` of a `type` declaration (a struct type is a class, an interface type an interface, anything else a type alias; the `type` keyword and a group's parentheses are a definition wrapper, §6.6). Struct fields and interface methods are members, not definitions. Package-level `var` and `const` are module-level code, as in Python and TS/JS. Doc comments are ordinary comments (trivia).
 
 ---
 
@@ -1444,6 +1462,11 @@ The phases are implemented in order; each phase is committed once its acceptance
     - `test/panel-harness.html` is a development tool that runs the side panel in an ordinary page with a fake API and a fake `chrome` object.
   - **CI:** the `extension` job in CI builds the WASM on Ubuntu and runs the tests.
 
+### Phase 7 — Go
+- **Work:** Go as the fourth language, in two steps. 7a: the grammar, the adapter (canonicalization, definitions, references, signatures, entry point hints), the file policy and the diff rules (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: the call graph (module resolution with `go.mod`, a package as a directory, `SameModule` edges, the package API rule for `internal/` directories), then a gofmt corpus and Go pull requests in the regression set.
+- **Acceptance criteria:** gofmt-only changes are `Cosmetic`; the Go API rules of §6.7 and §6.8 are covered by tests; the browser extension's WASM still builds; in 7b, callers in other packages are found through imports.
+- **Status:** 7a is done. `tree-sitter-go` is pure C with no external scanner, and the WASM module builds with it. Tests: Go cases in `blastree-ast/tests/equivalence.rs` and `extraction.rs`, the diff scenario `go_api`, and Go signature rules in `signature.rs`.
+
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
 
@@ -1515,4 +1538,5 @@ The phases are implemented in order; each phase is committed once its acceptance
 - Python implicit string concatenation (`"a" "b"` = `"ab"`).
 - Recognizing function ↔ method conversions (moving into a class) as moves.
 - An incremental parse cache.
-- Phase 2 languages: Rust, Go, Java.
+- More languages: Rust, Java.
+- Go: receiver (`T` ↔ `*T`) and type parameter changes in signatures; exported package-level `var`/`const` as API; gofmt's `-s` simplifications (`[]T{T{1}}` = `[]T{{1}}`).

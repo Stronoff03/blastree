@@ -14,6 +14,7 @@
 mod actions;
 mod aggregate;
 mod global;
+mod go;
 mod grammar;
 mod lines;
 mod matcher;

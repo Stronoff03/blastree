@@ -49,7 +49,8 @@ impl GrammarNames {
 }
 
 fn grammar_names(adapter: &dyn LanguageAdapter) -> &'static GrammarNames {
-    static TABLES: [OnceLock<GrammarNames>; 4] = [
+    static TABLES: [OnceLock<GrammarNames>; 5] = [
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -60,6 +61,7 @@ fn grammar_names(adapter: &dyn LanguageAdapter) -> &'static GrammarNames {
         LanguageId::Tsx => 1,
         LanguageId::JavaScript => 2,
         LanguageId::Python => 3,
+        LanguageId::Go => 4,
     };
     TABLES[slot].get_or_init(|| GrammarNames::new(&adapter.tree_sitter_language()))
 }
