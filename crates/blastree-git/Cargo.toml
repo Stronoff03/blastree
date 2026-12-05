@@ -4,6 +4,8 @@ description = "Git CLI backend for Blastree: merge-base, changed files, renames 
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [dependencies]
 globset.workspace = true

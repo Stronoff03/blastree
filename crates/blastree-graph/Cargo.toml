@@ -4,6 +4,8 @@ description = "Confidence-labelled call graph, blast radius and risk score for B
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["parallel"]

@@ -1,5 +1,5 @@
 name: Blastree
-description: Semantic diff and blast radius analysis for pull requests (TypeScript, JavaScript, Python).
+description: Semantic diff and blast radius analysis for pull requests (TypeScript, JavaScript, Python, Go).
 branding:
   icon: git-pull-request
   color: orange

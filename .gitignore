@@ -9,3 +9,11 @@
 **/*.rs.bk
 .DS_Store
 Thumbs.db
+
+# Never commit secrets or local tool settings
+.env
+.env.*
+*.pem
+*.key
+*.p12
+.claude/

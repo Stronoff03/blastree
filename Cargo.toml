@@ -6,6 +6,8 @@ members = ["crates/*"]
 version = "0.1.0"
 edition = "2024"
 publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Stronoff03/blastree"
 
 # Internal crates are added here as `blastree-x = { path = "crates/blastree-x" }` in the
 # phase where another crate first uses them. Allowed dependency direction (SPEC §4.3):

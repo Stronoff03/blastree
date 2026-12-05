@@ -4,6 +4,8 @@ description = "The `blastree` command-line tool: semantic diff and blast radius 
 version.workspace = true
 edition.workspace = true
 publish.workspace = true
+license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "blastree"
