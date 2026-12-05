@@ -2,7 +2,7 @@
 //!
 //! Responsibilities (see `docs/SPEC.md` §5.6 and §7):
 //!
-//! - module resolution for TypeScript/JavaScript and Python,
+//! - module resolution for TypeScript/JavaScript, Python and Go,
 //! - building the `EdgeConfidence`-labelled call graph,
 //! - ghost nodes and dangling references for removed symbols,
 //! - reverse BFS from changed symbols with confidence propagation,
@@ -214,6 +214,8 @@ fn limit_to_package_api(changes: &mut [SemanticChange], graph: &CallGraph) {
 /// - TS/JS: inside a `package.json` package with a known entry, only what
 ///   the entry exposes. Outside one (an application, or no entry found),
 ///   every export counts, as before.
+/// - Go: every exported name, except in `package main` and below an
+///   `internal/` or `testdata/` directory.
 fn is_package_api(graph: &CallGraph, head: Option<&SymbolKey>, old: Option<&SymbolKey>) -> bool {
     let keys: Vec<&SymbolKey> = head.into_iter().chain(old).collect();
     // Tests are never API, whatever their names look like.
@@ -235,6 +237,8 @@ fn is_package_api(graph: &CallGraph, head: Option<&SymbolKey>, old: Option<&Symb
         let path = key.file_path.as_str();
         if path.ends_with(".py") || path.ends_with(".pyi") {
             !is_private_python_module(path)
+        } else if path.ends_with(".go") {
+            !graph.go_private.contains(path)
         } else {
             !graph
                 .package_roots

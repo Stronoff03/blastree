@@ -3,12 +3,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use blastree_ast::{
-    ImportedName, LanguageId, MODULE_SYMBOL, ParsedFile, ReferenceKind, SemanticRole, SymbolDef,
+    AstArena, ImportedName, LanguageId, MODULE_SYMBOL, ParsedFile, ReferenceKind, SemanticRole,
+    SymbolDef,
 };
 
 use crate::{
     model::SymbolKey,
-    resolve::{ModuleRef, ModuleResolver, py_submodule},
+    resolve::{ModuleRef, ModuleResolver, dirname, py_submodule},
 };
 
 /// Barrel re-exports, Python import chains and inheritance are followed this
@@ -34,12 +35,18 @@ pub(crate) struct FileIndex<'a> {
     pub parsed: &'a ParsedFile,
     pub path: &'a str,
     pub is_python: bool,
+    pub is_go: bool,
+    /// Go: the name in the `package` clause.
+    pub go_package: Option<&'a str>,
+    /// Go: method qualified name -> receiver variable (`c` in
+    /// `func (c *Client) Do()`).
+    receivers: HashMap<&'a str, &'a str>,
     pub defs: HashMap<&'a str, &'a SymbolDef>,
     /// TS/JS: export name -> definition.
     exports: HashMap<&'a str, &'a SymbolDef>,
     pub bindings: HashMap<&'a str, Binding<'a>>,
     reexports: Vec<ReExport<'a>>,
-    /// Python `from m import *`.
+    /// Python `from m import *`, Go `import . "m"`.
     star_imports: Vec<&'a str>,
     /// Class qualified name -> base class names.
     extends: HashMap<&'a str, Vec<&'a str>>,
@@ -47,13 +54,22 @@ pub(crate) struct FileIndex<'a> {
 
 impl<'a> FileIndex<'a> {
     pub(crate) fn new(parsed: &'a ParsedFile) -> Self {
-        let is_python = parsed.arena.language == LanguageId::Python;
+        let arena = &parsed.arena;
+        let is_python = arena.language == LanguageId::Python;
+        let is_go = arena.language == LanguageId::Go;
         let mut defs = HashMap::new();
         let mut exports = HashMap::new();
+        let mut receivers = HashMap::new();
         for def in &parsed.definitions {
             defs.entry(def.qualified_name.as_str()).or_insert(def);
             for name in &def.export_names {
                 exports.entry(name.as_str()).or_insert(def);
+            }
+            if is_go
+                && def.role == SemanticRole::MethodDef
+                && let Some(receiver) = go_receiver_name(arena, def)
+            {
+                receivers.insert(def.qualified_name.as_str(), receiver);
             }
         }
         let mut bindings = HashMap::new();
@@ -67,7 +83,7 @@ impl<'a> FileIndex<'a> {
                     imported,
                     local,
                 } => {
-                    if is_python && local == "*" {
+                    if (is_python || is_go) && local == "*" {
                         star_imports.push(module.as_str());
                     } else if !local.is_empty() && *imported != ImportedName::SideEffect {
                         bindings.entry(local.as_str()).or_insert(Binding {
@@ -97,6 +113,9 @@ impl<'a> FileIndex<'a> {
             parsed,
             path: &parsed.arena.file_path,
             is_python,
+            is_go,
+            go_package: is_go.then(|| go_package_name(arena)).flatten(),
+            receivers,
             defs,
             exports,
             bindings,
@@ -120,12 +139,40 @@ impl<'a> FileIndex<'a> {
     }
 }
 
+/// The name in a Go file's `package` clause.
+fn go_package_name(arena: &AstArena) -> Option<&str> {
+    let clause = arena
+        .children(arena.root)
+        .iter()
+        .copied()
+        .find(|&c| arena.kind(c) == "package_clause")?;
+    arena
+        .named_children(clause)
+        .next()
+        .and_then(|n| arena.label(n))
+}
+
+/// The receiver variable of a Go method; none for `func (*T) M()` or `_`.
+fn go_receiver_name<'a>(arena: &'a AstArena, def: &SymbolDef) -> Option<&'a str> {
+    let list = arena.child_by_field(def.node, "receiver")?;
+    let param = arena.named_children(list).next()?;
+    let name = arena.label(arena.child_by_field(param, "name")?)?;
+    (name != "_").then_some(name)
+}
+
+/// Go test files belong to their package only for the `go test` build.
+pub(crate) fn is_go_test(path: &str) -> bool {
+    path.ends_with("_test.go")
+}
+
 /// Head indexes, optionally overlaid with base versions of changed files.
 #[derive(Clone, Copy)]
 pub(crate) struct Table<'t, 'a> {
     pub head: &'t BTreeMap<&'a str, FileIndex<'a>>,
     pub overlay: Option<&'t BTreeMap<&'a str, FileIndex<'a>>>,
     pub dirs: &'t HashSet<String>,
+    /// Go package directory -> its `.go` files (test files too), sorted.
+    pub go_dirs: &'t BTreeMap<String, Vec<&'a str>>,
 }
 
 impl<'t, 'a> Table<'t, 'a> {
@@ -141,6 +188,37 @@ impl<'t, 'a> Table<'t, 'a> {
 
     fn has_dir(&self, dir: &str) -> bool {
         self.dirs.contains(dir)
+    }
+
+    /// The Go files of a package directory, in path order.
+    pub(crate) fn go_files(&self, dir: &str) -> Vec<&'t FileIndex<'a>> {
+        self.go_dirs
+            .get(dir)
+            .into_iter()
+            .flatten()
+            .filter_map(|p| self.file(p))
+            .collect()
+    }
+
+    /// A directory with at least one non-test Go file: an importable package.
+    fn has_go_package(&self, dir: &str) -> bool {
+        self.go_dirs
+            .get(dir)
+            .is_some_and(|files| files.iter().any(|p| !is_go_test(p)))
+    }
+
+    /// The other files of `file`'s Go package: the same directory and
+    /// `package` clause. Test files are visible only from test files.
+    pub(crate) fn go_siblings(&self, file: &FileIndex<'_>) -> Vec<&'t FileIndex<'a>> {
+        let from_test = is_go_test(file.path);
+        self.go_files(dirname(file.path))
+            .into_iter()
+            .filter(|f| {
+                f.path != file.path
+                    && f.go_package == file.go_package
+                    && (from_test || !is_go_test(f.path))
+            })
+            .collect()
     }
 }
 
@@ -174,6 +252,10 @@ pub(crate) struct Resolver<'t, 'a> {
 impl<'a> Resolver<'_, 'a> {
     fn module_for(&self, from: &FileIndex<'_>, spec: &str) -> Option<ModuleRef> {
         let exists = |p: &str| self.table.exists(p);
+        if from.is_go {
+            let has_package = |d: &str| self.table.has_go_package(d);
+            return self.modules.resolve_go(spec, &has_package);
+        }
         if from.is_python {
             let has_dir = |d: &str| self.table.has_dir(d);
             self.modules.resolve_py(from.path, spec, &exists, &has_dir)
@@ -220,6 +302,20 @@ impl<'a> Resolver<'_, 'a> {
     pub(crate) fn export_of(&self, module: &ModuleRef, name: &str, depth: u32) -> Option<Hit> {
         if depth > MAX_INDIRECTION {
             return None;
+        }
+        if module.go {
+            // An exported package-level name of a non-test file.
+            let dir = module.package_dir.as_deref()?;
+            return self
+                .table
+                .go_files(dir)
+                .into_iter()
+                .filter(|f| !is_go_test(f.path))
+                .find_map(|f| {
+                    f.def(name)
+                        .filter(|d| d.is_exported && !d.qualified_name.contains('.'))
+                        .map(|d| (symbol(f.path, d), 0))
+                });
         }
         let file = module.file.as_deref().and_then(|f| self.table.file(f));
         let is_python = file.map_or(module.package_dir.is_some(), |f| f.is_python);
@@ -281,7 +377,9 @@ impl<'a> Resolver<'_, 'a> {
     }
 
     /// An unqualified name as seen from `from_symbol`: an enclosing or
-    /// top-level definition of `scope`, then an import binding of `ctx`.
+    /// top-level definition of `scope`, a Go package-level definition in
+    /// another file of the package (indirect), then an import binding of
+    /// `ctx`.
     pub(crate) fn name_hit(
         &self,
         ctx: &FileIndex<'_>,
@@ -300,6 +398,15 @@ impl<'a> Resolver<'_, 'a> {
             {
                 return Some((symbol(scope.path, def), 0));
             }
+        }
+        if scope.is_go
+            && let Some(hit) = self.table.go_siblings(scope).into_iter().find_map(|f| {
+                f.def(name)
+                    .filter(|d| d.role != SemanticRole::MethodDef)
+                    .map(|d| (symbol(f.path, d), 1))
+            })
+        {
+            return Some(hit);
         }
         if let Some(b) = ctx.bindings.get(name) {
             return self.binding_hit(ctx, b, 0);
@@ -323,6 +430,16 @@ impl<'a> Resolver<'_, 'a> {
                 if let Some(def) = file.def(&qualified) {
                     return Some((symbol(file.path, def), 0));
                 }
+                // Go methods may be declared in any file of the package.
+                if file.is_go
+                    && let Some(hit) = self
+                        .table
+                        .go_siblings(file)
+                        .into_iter()
+                        .find_map(|f| f.def(&qualified).map(|d| (symbol(f.path, d), 1)))
+                {
+                    return Some(hit);
+                }
                 self.base_classes(key).into_iter().find_map(|base| {
                     self.member_hit(&Entity::Symbol(base), name, depth + 1)
                         .map(|(e, h)| (e, h + 1))
@@ -331,16 +448,57 @@ impl<'a> Resolver<'_, 'a> {
         }
     }
 
+    /// A type that can have members: a class or interface, or any Go named
+    /// type (`type Celsius float64` can have methods too).
     fn is_class(&self, key: &SymbolKey) -> bool {
+        let Some(file) = self.table.file(&key.file_path) else {
+            return false;
+        };
+        file.def(&key.qualified_name).is_some_and(|d| {
+            matches!(
+                d.role,
+                SemanticRole::ClassOrStructDef | SemanticRole::InterfaceOrTraitDef
+            ) || (file.is_go && d.role == SemanticRole::TypeAliasDef)
+        })
+    }
+
+    /// `c` in `c.helper()` inside `func (c *Client) Do()`: the receiver's
+    /// type, which may be declared in another file of the package.
+    fn go_receiver(
+        &self,
+        ctx: &FileIndex<'_>,
+        scope: &FileIndex<'_>,
+        from_symbol: &str,
+        name: &str,
+    ) -> Option<Hit> {
+        if scope.receivers.get(from_symbol) != Some(&name) {
+            return None;
+        }
+        let type_name = from_symbol.split('.').next()?;
+        match self.name_hit(ctx, scope, MODULE_SYMBOL, type_name)? {
+            hit @ (Entity::Symbol(_), _) => Some(hit),
+            _ => None,
+        }
+    }
+
+    /// Other definitions of a Go symbol with the same name in its package:
+    /// files for other platforms or build tags (`open_linux.go`,
+    /// `open_windows.go`). A call reaches whichever one is built.
+    pub(crate) fn go_variants(&self, key: &SymbolKey) -> Vec<SymbolKey> {
+        let Some(file) = self.table.file(&key.file_path) else {
+            return Vec::new();
+        };
+        if !file.is_go {
+            return Vec::new();
+        }
         self.table
-            .file(&key.file_path)
-            .and_then(|f| f.def(&key.qualified_name))
-            .is_some_and(|d| {
-                matches!(
-                    d.role,
-                    SemanticRole::ClassOrStructDef | SemanticRole::InterfaceOrTraitDef
-                )
+            .go_siblings(file)
+            .into_iter()
+            .filter_map(|f| {
+                f.def(&key.qualified_name)
+                    .map(|d| SymbolKey::new(f.path, d.qualified_name.as_str()))
             })
+            .collect()
     }
 
     pub(crate) fn base_classes(&self, class: &SymbolKey) -> Vec<SymbolKey> {
@@ -399,6 +557,14 @@ impl<'a> Resolver<'_, 'a> {
         let mut segments = qualifier.split('.');
         let first = segments.next().unwrap_or_default();
         let (mut entity, mut hops) = match first {
+            // Go has no `this`: a method's receiver is an ordinary name.
+            name if scope.is_go => match self
+                .go_receiver(ctx, scope, from_symbol, name)
+                .or_else(|| self.name_hit(ctx, scope, from_symbol, name))
+            {
+                Some(hit) => hit,
+                None => return self.unbound_or_external(ctx, name),
+            },
             "this" | "self" | "cls" => match self.enclosing_class(scope, from_symbol) {
                 Some(class) => (Entity::Symbol(class), 0),
                 None => return Chain::Unknown,

@@ -1,0 +1,78 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+cmd/shop/main.go::main -> cmd/shop/main.go::checkout [exact]
+cmd/shop/main.go::checkout -> internal/store/store.go::Save [exact]
+cmd/shop/main.go::checkout -> pricing/discount.go::ApplyDiscount [exact]
+cmd/shop/main.go::checkout -> pricing/engine.go::Engine [exact]
+cmd/shop/main.go::checkout -> pricing/engine.go::Engine.Total [heuristic]
+pricing/discount.go::ApplyDiscount -> pricing/tax.go::CalculateTax [same_module]
+pricing/discount_test.go::TestApplyDiscount -> pricing/discount.go::ApplyDiscount [exact]
+pricing/engine.go::Engine.Total -> pricing/engine_util.go::Engine.round [same_module]
+pricing/engine.go::Engine.Total -> pricing/tax.go::CalculateTax [same_module]
+pricing/tax.go::CalculateTax -> pricing/rate_linux.go::defaultRate [same_module]
+pricing/tax.go::CalculateTax -> pricing/rate_windows.go::defaultRate [same_module]
+pricing/tax_test.go::TestCalculateTax -> pricing/tax.go::CalculateTax [same_module]
+report/report.go::Legacy -> pricing/legacy.go::LegacyTotal (ghost) [exact]
+report/summary.go::Summary -> pricing/tax.go::CalculateTax [same_module]
+shop.go::Quote -> pricing/discount.go::ApplyDiscount [exact]
+--- entry points ---
+cmd/shop/main.go::checkout: HttpRoute
+cmd/shop/main.go::main: Main
+shop.go::Quote: PublicPackageExport
+--- changes ---
+behavioral updated `checkout` in cmd/shop/main.go #b94414f867120338
+    - literal_changed (behavioral): added `"order"`
+structural updated `Save` in internal/store/store.go #23c3a4ea05549c78
+    - signature_changed (structural): added `key string`
+    - signature_changed (structural): required parameter `key` added (not part of the package API)
+behavioral updated `Engine.round` in pricing/engine_util.go #8ddb063ecc158bb4
+    - call_changed (behavioral): `Round` -> `Floor`
+structural deleted `<module>` in pricing/legacy.go #3fe4c7e0711ea1c4
+    - export_changed (structural): removed `package pricing`
+breaking_api deleted `LegacyTotal` in pricing/legacy.go #2c4036a4e2b840a3
+    - export_removed (breaking_api): exported `LegacyTotal` deleted
+    - dangling_reference (breaking_api): `LegacyTotal` is still referenced from report/report.go:11
+behavioral updated `CalculateTax` in pricing/tax.go #cdbce376049fe975
+    - literal_changed (behavioral): `0.18` -> `0.20`
+--- blast radius ---
+cmd/shop/main.go::checkout #b94414f867120338
+  definite:
+    hop 1 cmd/shop/main.go::main L11 [exact] entry=Main via main <- checkout
+  possible:
+  dangling:
+pricing/engine_util.go::Engine.round #8ddb063ecc158bb4
+  definite:
+    hop 1 pricing/engine.go::Engine.Total L9 [same_module] via Engine.Total <- Engine.round
+  possible:
+    hop 2 cmd/shop/main.go::checkout L16 [heuristic] entry=HttpRoute via checkout <- Engine.Total <- Engine.round
+    hop 3 cmd/shop/main.go::main L11 [heuristic] entry=Main via main <- checkout <- Engine.Total <- Engine.round
+  dangling:
+pricing/legacy.go::LegacyTotal #2c4036a4e2b840a3
+  definite:
+    hop 1 report/report.go::Legacy L9 [exact] via Legacy <- LegacyTotal
+  possible:
+  dangling:
+    report/report.go:11:9
+pricing/tax.go::CalculateTax #cdbce376049fe975
+  definite:
+    hop 1 pricing/discount.go::ApplyDiscount L4 [same_module] via ApplyDiscount <- CalculateTax
+    hop 1 pricing/engine.go::Engine.Total L9 [same_module] via Engine.Total <- CalculateTax
+    hop 1 pricing/tax_test.go::TestCalculateTax L5 [same_module] test via TestCalculateTax <- CalculateTax
+    hop 1 report/summary.go::Summary L6 [same_module] via Summary <- CalculateTax
+    hop 2 cmd/shop/main.go::checkout L16 [same_module] entry=HttpRoute via checkout <- ApplyDiscount <- CalculateTax
+    hop 2 pricing/discount_test.go::TestApplyDiscount L9 [same_module] test via TestApplyDiscount <- ApplyDiscount <- CalculateTax
+    hop 2 shop.go::Quote L7 [same_module] entry=PublicPackageExport via Quote <- ApplyDiscount <- CalculateTax
+    hop 3 cmd/shop/main.go::main L11 [same_module] entry=Main via main <- checkout <- ApplyDiscount <- CalculateTax
+  possible:
+  dangling:
+--- risk ---
+breaking_change x1: +25
+behavioral_change x3: +24
+direct_caller x5: +20
+indirect_caller x2: +4
+entry_point x3: +30
+cap x1: -3
+score 100 (high); unresolved dynamic calls 0, unresolved imports 1

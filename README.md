@@ -57,7 +57,7 @@ Every change to a symbol falls into one of four categories:
 | **Structural** | Same behavior, different shape | a moved function, a renamed local variable, reordered imports |
 | **Cosmetic** | Only the spelling changed | whitespace, comments, quote style, trailing commas, `0x1F` vs `31` |
 
-The blast radius follows every changed symbol through the call graph to its callers, up to a configurable depth. Each edge is marked `exact` (resolved through imports) or `heuristic` (matched by name). Entry points such as the package's public API, `main` and CLI handlers raise the risk score.
+The blast radius follows every changed symbol through the call graph to its callers, up to a configurable depth. Each edge is marked `exact` (the same file, or resolved through an import), `same_module` (resolved indirectly: a barrel re-export, inheritance, another file of the same Go package) or `heuristic` (matched by name). Entry points such as the package's public API, `main` and CLI handlers raise the risk score.
 
 ## Language support
 
@@ -67,7 +67,7 @@ The blast radius follows every changed symbol through the call graph to its call
 | TSX | `.tsx` | yes | yes |
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | yes | yes |
 | Python | `.py`, `.pyi` | yes | yes |
-| Go | `.go` | yes | in progress |
+| Go | `.go` | yes | yes |
 
 Files in other languages are still listed with their line counts, but they are not analyzed on the AST.
 

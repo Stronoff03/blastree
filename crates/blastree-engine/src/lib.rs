@@ -21,7 +21,7 @@ use blastree_report::{
 const MAX_ERROR_PERCENT: u32 = 5;
 
 /// Non-source files the call graph reads (module resolution, entry points).
-const PROJECT_FILES: &[&str] = &["package.json", "tsconfig.json", "jsconfig.json"];
+const PROJECT_FILES: &[&str] = &["package.json", "tsconfig.json", "jsconfig.json", "go.mod"];
 
 #[derive(Default)]
 pub struct Settings {
@@ -410,6 +410,8 @@ mod tests {
         assert!(wanted("src/a.ts", &policy));
         assert!(wanted("package.json", &policy));
         assert!(wanted("web/tsconfig.json", &policy));
+        assert!(wanted("services/api/go.mod", &policy));
+        assert!(!wanted("go.sum", &policy));
         assert!(!wanted("README.md", &policy));
         assert!(!wanted("node_modules/x/index.js", &policy));
     }

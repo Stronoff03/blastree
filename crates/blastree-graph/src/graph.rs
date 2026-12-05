@@ -10,12 +10,12 @@ use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
 use crate::{
-    index::{Binding, Chain, Entity, FileIndex, MAX_INDIRECTION, Resolver, Table},
+    index::{Binding, Chain, Entity, FileIndex, MAX_INDIRECTION, Resolver, Table, is_go_test},
     model::{
         DanglingGroup, Edge, EdgeConfidence, GraphError, GraphInput, GraphOptions, Location,
         SymbolKey,
     },
-    resolve::{ModuleRef, ModuleResolver, dirname, join, load_tsconfig, ts_file},
+    resolve::{ModuleRef, ModuleResolver, dirname, join, load_go_modules, load_tsconfig, ts_file},
 };
 
 /// Common method names that would connect unrelated code (SPEC §7.3).
@@ -74,6 +74,9 @@ pub struct CallGraph {
     pub(crate) public_files: BTreeSet<String>,
     /// Directories of `package.json` files with at least one entry found.
     pub(crate) package_roots: BTreeSet<String>,
+    /// Go files nothing outside the repository can import: `package main`,
+    /// and packages under an `internal` or `testdata` directory.
+    pub(crate) go_private: BTreeSet<String>,
     /// Test file patterns, for paths that have no node (deleted symbols).
     tests: GlobSet,
     pub unresolved_dynamic_calls: u32,
@@ -200,6 +203,14 @@ pub fn build_graph(
             dir = dirname(dir);
         }
     }
+    let head_go = go_dirs(head.values());
+    let all_go = go_dirs(head.values().chain(overlay.values()));
+    let go_private = head
+        .values()
+        .chain(overlay.values())
+        .filter(|f| f.is_go && is_go_private(f))
+        .map(|f| f.path.to_string())
+        .collect();
 
     let modules = ModuleResolver {
         ts: match &options.tsconfig {
@@ -208,6 +219,7 @@ pub fn build_graph(
                 .or_else(|| load_tsconfig(input.project_files, "jsconfig.json", &mut warnings)),
         },
         python_roots: python_roots(options, &head),
+        go_modules: load_go_modules(input.project_files, &mut warnings),
     };
 
     // Nodes: every head definition and every file's `<module>`.
@@ -242,6 +254,7 @@ pub fn build_graph(
         head: &head,
         overlay: None,
         dirs: &dirs,
+        go_dirs: &head_go,
     };
     let ctx = Context {
         head: Resolver {
@@ -253,6 +266,7 @@ pub fn build_graph(
                 head: &head,
                 overlay: Some(&overlay),
                 dirs: &dirs,
+                go_dirs: &all_go,
             },
             modules: &modules,
         },
@@ -338,6 +352,7 @@ pub fn build_graph(
         public_api: BTreeSet::new(),
         public_files: BTreeSet::new(),
         package_roots: BTreeSet::new(),
+        go_private,
         tests,
         unresolved_dynamic_calls,
         unresolved_imports,
@@ -363,6 +378,32 @@ fn glob_set<'p>(patterns: impl Iterator<Item = &'p String>) -> Result<GlobSet, G
         pattern: String::new(),
         message: e.to_string(),
     })
+}
+
+/// Go package directory -> its files, sorted.
+fn go_dirs<'t, 'a: 't>(
+    files: impl Iterator<Item = &'t FileIndex<'a>>,
+) -> BTreeMap<String, Vec<&'a str>> {
+    let mut dirs: BTreeMap<String, Vec<&'a str>> = BTreeMap::new();
+    for file in files.filter(|f| f.is_go) {
+        dirs.entry(dirname(file.path).to_string())
+            .or_default()
+            .push(file.path);
+    }
+    for files in dirs.values_mut() {
+        files.sort_unstable();
+        files.dedup();
+    }
+    dirs
+}
+
+/// `package main`, or a directory below `internal/` (importable only from
+/// inside the module) or `testdata/` (ignored by the go tool).
+fn is_go_private(file: &FileIndex<'_>) -> bool {
+    file.go_package == Some("main")
+        || dirname(file.path)
+            .split('/')
+            .any(|part| part == "internal" || part == "testdata")
 }
 
 fn python_roots(options: &GraphOptions, head: &BTreeMap<&str, FileIndex<'_>>) -> Vec<String> {
@@ -425,8 +466,12 @@ fn confidence(hops: u32) -> EdgeConfidence {
     }
 }
 
-fn is_relative(file: &FileIndex<'_>, module: &str) -> bool {
-    if file.is_python {
+/// An import that must resolve inside the repository: a relative TS/JS or
+/// Python import, or a Go import path below one of the repository's modules.
+fn is_relative(ctx: &Context<'_, '_>, file: &FileIndex<'_>, module: &str) -> bool {
+    if file.is_go {
+        ctx.head.modules.is_internal_go(module)
+    } else if file.is_python {
         module.starts_with('.')
     } else {
         module.starts_with("./") || module.starts_with("../")
@@ -495,7 +540,7 @@ fn unresolved_module(
     module: &str,
     out: &mut FileOutcome,
 ) {
-    if !is_relative(file, module) {
+    if !is_relative(ctx, file, module) {
         return;
     }
     let probe = Binding {
@@ -561,6 +606,10 @@ fn use_outcome(
     let head = ctx.head.chain(file, file, from, qualifier, &r.target);
     if let Chain::Hit((entity, hops)) = &head {
         if let Entity::Symbol(key) = entity {
+            for variant in ctx.head.go_variants(key) {
+                out.edges
+                    .push((from.to_string(), variant, confidence(*hops)));
+            }
             out.edges
                 .push((from.to_string(), key.clone(), confidence(*hops)));
         }
@@ -574,7 +623,10 @@ fn use_outcome(
         out.edges.push((from.to_string(), key, confidence(hops)));
         return;
     }
-    if head != Chain::Unknown || !callable {
+    // An unqualified Go name that is not in the package is a builtin
+    // (`len`, `append`) or a local variable: it cannot name a function of
+    // another package.
+    if head != Chain::Unknown || !callable || (file.is_go && qualifier.is_none()) {
         return;
     }
     let pool = if qualifier.is_some() {
@@ -683,6 +735,15 @@ fn mark_entry_points(
         public_exports(resolver, file, 0, &mut marks, &mut graph.public_files);
     }
 
+    // Go: the package at the root of each module, like a package entry.
+    for module in &resolver.modules.go_modules {
+        for file in table.go_files(&module.dir) {
+            if !is_go_test(file.path) && file.go_package != Some("main") {
+                public_exports(resolver, file, 0, &mut marks, &mut graph.public_files);
+            }
+        }
+    }
+
     for (key, kind) in marks {
         if kind == EntryPointKind::PublicPackageExport {
             graph.public_api.insert(key.clone());
@@ -756,14 +817,9 @@ fn public_exports(
             {
                 public_exports(resolver, target, depth + 1, marks, files);
             }
-        } else if let Some((Entity::Symbol(key), _)) = resolver.export_of(
-            &ModuleRef {
-                file: Some(file.path.to_string()),
-                package_dir: None,
-            },
-            re.exported,
-            0,
-        ) {
+        } else if let Some((Entity::Symbol(key), _)) =
+            resolver.export_of(&ModuleRef::file(file.path.to_string()), re.exported, 0)
+        {
             marks.push((key, kind));
         }
     }

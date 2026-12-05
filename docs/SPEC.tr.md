@@ -541,7 +541,7 @@ pub enum RiskTermKind {
 pub struct GraphInput<'a> {
     pub head: &'a [&'a ParsedFile],      // head ağacındaki tüm desteklenen kaynak dosyalar
     pub base: &'a [&'a ParsedFile],      // PR'ın değiştirdiği/sildiği dosyaların base sürümleri
-    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json (head)
+    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json, go.mod (head)
 }
 
 pub struct GraphOptions {
@@ -814,14 +814,15 @@ GumTree bir PR için yüzlerce düğüm aksiyonu üretir; rapor sembol bazlıdı
 | :--- | :--- | :--- | :--- |
 | 1 | Bir import bildiriminin içinde | `ImportChanged` | Taşıma: `Cosmetic` (yan etkili import'ta `Structural`); yan etkili import ekleme/silme: `Behavioral`; diğerleri: `Structural` |
 | 2 | Bir export bildiriminin listesinde (bildirdiği tanımın içinde değil) | `ExportChanged`; silinen re-export: `ExportRemoved` | `Structural`; silinen re-export: `BreakingApi` |
-| 3 | Bir tip annotation'ının içinde | `TypeAnnotationChanged` | `Structural` |
-| 4 | Tanımın kendi parametre listesinde, default değer dışında | `SignatureChanged` | `Structural` (uyumsuzluk §6.8 ile ayrıca `BreakingApi` kanıtı ekler) |
-| 5 | Güncellenen anonim token | `OperatorChanged` | `Behavioral` |
-| 6 | `ControlFlow` düğümünün `condition` alanında | `ConditionChanged` | `Behavioral` |
-| 7 | Literal | `LiteralChanged` | `Behavioral` |
-| 8 | Eklenen/silinen/taşınan deyim (ebeveyni blok) | `StatementInserted` / `StatementDeleted` / `StatementMoved` | `Behavioral` |
-| 9 | Aynı deyim içinde en yakın `return`/`throw` veya çağrı | `ReturnOrThrowChanged` / `CallChanged` | `Behavioral` |
-| 10 | Diğer | aksiyona göre `StatementInserted` / `StatementDeleted` / `ExpressionChanged` / `StatementMoved` | `Behavioral` |
+| 3 | Bir Go package bildiriminin içinde (`package pricing`: import edenlerin pakete eriştiği ad; eklenen veya silinen her dosyada bulunur) | `ExportChanged` | `Structural` |
+| 4 | Bir tip annotation'ının içinde | `TypeAnnotationChanged` | `Structural` |
+| 5 | Tanımın kendi parametre listesinde, default değer dışında | `SignatureChanged` | `Structural` (uyumsuzluk §6.8 ile ayrıca `BreakingApi` kanıtı ekler) |
+| 6 | Güncellenen anonim token | `OperatorChanged` | `Behavioral` |
+| 7 | `ControlFlow` düğümünün `condition` alanında | `ConditionChanged` | `Behavioral` |
+| 8 | Literal | `LiteralChanged` | `Behavioral` |
+| 9 | Eklenen/silinen/taşınan deyim (ebeveyni blok) | `StatementInserted` / `StatementDeleted` / `StatementMoved` | `Behavioral` |
+| 10 | Aynı deyim içinde en yakın `return`/`throw` veya çağrı | `ReturnOrThrowChanged` / `CallChanged` | `Behavioral` |
+| 11 | Diğer | aksiyona göre `StatementInserted` / `StatementDeleted` / `ExpressionChanged` / `StatementMoved` | `Behavioral` |
 
    Arayüz/tip tanımlarının içindeki kanıtlar tablodan bağımsız olarak `Structural`'dır (tiplerin çalışma zamanı davranışı yoktur); ancak tanım export ediliyorsa bir üyenin silinmesi veya güncellenmesi kullanıcılarını kıracağı için `BreakingApi` olur. Tanımın kendi adının güncellenmesi kanıt üretmez (`Renamed` aksiyonudur). Eklenen veya silinen bir bölgenin içine/dışına taşınan düğüm kanıt olarak raporlanmaz (bölgenin kanıtı onu kapsar), yalnızca satır atfına katılır. Kanıtlar satır bazında birleştirilir ve değişiklik başına en fazla 20 tanesi tutulur (önce en yüksek kategoriler, sonra satır sırası).
 8. **Kararlı kimlik:** `id = hex(blake3(category | action | old_file_path | file_path | old_symbol | symbol | ordinal))[..16]` (alanlar `U+001F` ile ayrılır; `ordinal`, sıralanmış listede aynı alanlara sahip önceki değişikliklerin sayısıdır). Satır numaraları kimliğe dahil edilmez; böylece aynı değişiklik sonraki commit'lerde satırı kaysa bile aynı kimliği korur (SARIF `partialFingerprints` ve annotation tekilleştirme için).
@@ -863,7 +864,8 @@ Bir değişikliğin kategorisi, kendisine uyan tüm kuralların **maksimumudur**
 **Paket API'si (çağrı grafiği varken):** Yukarıdaki "export edilmiş" tanımı modül bazındadır. Bir paketin içinde iç modüllerin export'ları API değildir: repo dışından kimse onları import edemez, repo içindeki referanslar da değişikliği sarkan referansa çevirirdi (§7.4). Bu yüzden çağrı grafiği kurulduktan sonra, sarkan referans bırakmayan bir `BreakingApi` değişikliği, sembolü paket API'si değilse `Structural`'a indirilir. Kırıcı kanıtları `Structural` olur ve "(not part of the package API)" notu alır. Bir sembol paket API'sidir; şu durumlar hariç:
 - test dosyasındadır (§7.6);
 - yolunda `_private` biçiminde bir bileşen olan bir Python modülündedir (`pkg/_utils.py`; `__init__.py` sayılmaz) ve onu hiçbir açık paket yeniden dışa açmaz;
-- `package.json` girişi bir kaynak dosyaya çevrilebilen bir TS/JS paketindedir (§7.6) ve giriş ne sembolü, ne sınıfını, ne de (`export *` ile) dosyasını açar.
+- `package.json` girişi bir kaynak dosyaya çevrilebilen bir TS/JS paketindedir (§7.6) ve giriş ne sembolü, ne sınıfını, ne de (`export *` ile) dosyasını açar;
+- `package main` olan bir Go dosyasındadır ya da bir `internal/` dizininin (onu yalnızca kendi modülü import edebilir) veya bir `testdata/` dizininin (go aracı yok sayar) altındadır.
 
 Böyle bir paketin dışındaki TS/JS kodu (bir uygulama veya girişi çevrilemeyen bir paket) modül bazındaki kuralı korur. `blastree diff` ve tarayıcı eklentisinde çağrı grafiği olmadığı için onlar da korur. Kural, regresyon setinden doğdu (§12.6).
 
@@ -913,7 +915,7 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 
 ### 7.1. İndeksleme
 
-- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz. `package.json`, `tsconfig.json` ve `jsconfig.json` dosyaları da metin olarak `project_files` içinde gelir.
+- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz. `package.json`, `tsconfig.json`, `jsconfig.json` ve `go.mod` dosyaları da metin olarak `project_files` içinde gelir.
 - Dosyalar `blastree-graph`'a parse edilmiş (`ParsedFile`) olarak gelir; değişmemiş dosyalar bir kez parse edilir, değişen dosyalar için diff aşamasında üretilen head ayrıştırması yeniden kullanılır. Referans çözümleme dosya başına `rayon` ile paralel yapılır (`parallel` özelliği); sonuçlar dosya yolu sırasıyla birleştirilir.
 
 **Graf:** Kendi sıkıştırılmış komşuluk listesi (düğüm indeksleri, `BTreeMap` ile tekilleştirilmiş kenarlar, her düğümün çağırıcıları anahtar sırasıyla). `petgraph` gerekmez: graf yalnızca gelen kenarlarda BFS için kullanılır ve deterministik sıra elle korunur. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer olarak kullanır)" demektir.
@@ -941,11 +943,18 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 4. `import pkg.mod as m` ardından `m.f()` → nitelikli çağrı olarak çözümlenir.
 5. `__init__.py` üzerinden yeniden dışa açılan adlar barrel gibi izlenir.
 
+**Go**
+1. Paket bir dizindir. Her `go.mod` bir modül bildirir: `module` yolu `go.mod`'un dizinine eşlenir. Hedefi repo içinde bir dizin olan `replace` yönergeleri (`=> ./tools`) de kendi modül yollarını eşler.
+2. Bir import yolu, yolu en uzun eşleşen modül üzerinden (iç içe modüller kazanır) `<modül dizini>/<yolun geri kalanı>`'na çözülür. Yol, test dışı en az bir `.go` dosyası olan bir dizini göstermelidir. Hiçbir modülün içinde olmayan yollar (standart kütüphane, bağımlılıklar) harici pakettir.
+3. Niteliksiz adlar önce aynı dosyada, sonra paketin diğer dosyalarında (aynı dizin ve `package` bildirimi; test dosyaları diğer test dosyalarını görür, test dışı dosyalar test dosyalarını görmez), sonra nokta import'larında (`import . "m"`) aranır.
+4. `pkg.Ad` ifadesinde `pkg` dosyanın import'larıyla çözülür; yalnızca paketin test dışı dosyalarındaki export edilmiş adlar eşleşir.
+
 **Uygulama ayrıntıları**
 - `paths` desenleri en fazla bir `*` içerir; birden çok desen uyarsa tsc gibi en uzun önekli desen kazanır. Hedefler `baseUrl`'e, `baseUrl` yoksa `paths`'i tanımlayan tsconfig'in dizinine göredir. `extends` yalnızca repo içi göreli yollar için izlenir (en fazla 10 seviye; dizi biçiminde son eleman en yakın temeldir); `@tsconfig/node18` gibi paket temelleri yok sayılır. Ayrıştırılamayan bir tsconfig uyarıya dönüşür.
 - Python: `import a.b` yerel olarak `a`'yı bağlar; `a.b.f()` çağrısı `a` paketinden `b` alt modülüne iner. `__init__.py`'si olmayan dizinler isim alanı paketi (namespace package) sayılır. Bir modülde ad aranırken sıra: alt modül, modül seviyesi tanım, o modüldeki import bağlaması (dolaylı adım), `from m import *` modülleri (dolaylı adım).
+- Go: takma adı yoksa bir import, yolun son elemanının adını bağlar; ana sürüm elemanı atlanır (`gopkg.in/yaml.v3` → `yaml`, `github.com/a/b/v2` → `b`). `_` import'ları ad bağlamaz. `module` satırı olmayan bir `go.mod` uyarıya dönüşür. Bir `go.mod`'un bildirdiği modül, aynı yolun `replace`'ine üstün gelir.
 - Barrel, Python import zinciri ve kalıtım dahil her dolaylı adım en fazla 5 seviye izlenir.
-- Hiçbir dosyaya çözülemeyen **göreli** import'lar `unresolved_imports` olarak sayılır; göreli olmayanlar harici paket kabul edilir ve sayılmaz.
+- Hiçbir dosyaya çözülemeyen **göreli** import'lar `unresolved_imports` olarak sayılır; göreli olmayanlar harici paket kabul edilir ve sayılmaz. Go'da repodaki modüllerden birinin içindeki bir import yolu göreli sayılır.
 
 ### 7.3. Kenar Çözümleme ve Güven Seviyeleri
 
@@ -971,7 +980,14 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 - Ad veya niteleyicinin ilk segmenti repo dışı bir modülden import edilmişse (`import axios from "axios"; axios.get()`) heuristic denenmez.
 - Repodaki bir modül çözüldüğü halde adı sağlamıyorsa (ve base'de de yoksa) heuristic denenmez.
 
-> TS/JS ve Python'da bir dosyadaki fonksiyon, başka bir dosyadan import edilmeden çağrılamaz. Bu yüzden `SameModule`, taslaktaki "aynı klasörde ad eşleşmesi" anlamında değil, "dolaylı yolla çözümlenmiş" anlamında kullanılır. Go (Faz 7b) ve Java gibi paket kapsamlı dillerde paket içi çözümleme de `SameModule` olacaktır.
+> TS/JS ve Python'da bir dosyadaki fonksiyon, başka bir dosyadan import edilmeden çağrılamaz. Bu yüzden `SameModule`, taslaktaki "aynı klasörde ad eşleşmesi" anlamında değil, "dolaylı yolla çözümlenmiş" anlamında kullanılır. Go ve Java gibi paket kapsamlı dillerde aynı paketin başka bir dosyasında bulunan ad da `SameModule`'dür; aynı dosyadaki veya açık bir import'un arkasındaki ad (`pricing.Total()`) `Exact`'tir.
+
+**Go'ya özgü kurallar:**
+- **Alıcılar (receiver):** `func (c *Client) Do()` içinde `c.helper()`, paketin herhangi bir dosyasında tanımlanmış olabilen `Client.helper` metoduna çözülür (başka dosyadan ise `SameModule`). Go'da `this` yoktur; alıcı sıradan bir addır, bu yüzden `this`/`self`/`super` özel anlam taşımaz.
+- **Gömülü alanlar** (`type Server struct { Handler }`) ve gömülü arayüzler taban sınıf gibi davranır: yükseltilen (promoted) metotları kalıtılmış üyelerdir.
+- **Derleme varyantları:** paket aynı adı birden çok dosyada tanımlıyorsa (`open_linux.go`, `open_windows.go`) bir referans her birine kenar alır; derleme kısıtları (build constraints) değerlendirilmez.
+- **Niteliksiz heuristic yok:** pakette bulunmayan niteliksiz bir ad ya yerleşik bir addır (`len`, `append`) ya da yerel bir değişkendir; başka bir paketin fonksiyonunu adlandıramaz, bu yüzden hiçbir zaman heuristic kenar almaz. Tipi bilinmeyen değişkenler üzerindeki çağrılar (`e.Total()`) diğer dillerdeki gibi metotlarla eşlenir.
+- Yalnızca struct ve arayüzler değil, her adlandırılmış Go tipi metot alabilir (`type Celsius float64`).
 
 ### 7.4. Silinen Semboller: Hayalet Düğüm ve Sarkan Referans
 
@@ -1010,11 +1026,12 @@ Graf head ağacından kurulur; ancak silinen, yeniden adlandırılan veya başka
 | `HttpRoute` | Python dekoratörleri: `@<x>.get/post/put/patch/delete/route/api_route` (Flask, FastAPI, blueprint/router). TS/JS: `<app\|router\|server>.<get\|post\|put\|patch\|delete\|all\|use\|route>(yol, handler)` çağrısında değer olarak geçilen handler. Next.js: `app/**/route.(ts\|js)` dosyalarında export edilen `GET/POST/PUT/PATCH/DELETE`; `pages/api/**` default export'u. Go: ilk argümanı string bir yol olan (`"/users"` veya Go 1.22'deki gibi `"GET /users/{id}"`) bir `<x>.<HandleFunc\|Handle\|GET\|Get\|POST\|Post...>(kalıp, ..., handler)` çağrısının son argümanı (bir fonksiyon adı veya literal'i): `net/http`, gorilla/mux, gin, echo, chi, fiber. |
 | `Main` | Python: `if __name__ == "__main__":` bloğunu içeren dosyanın `<module>`'ü; `main` adlı modül seviyesi fonksiyon. TS/JS: `package.json` `bin` dosyalarının `<module>`'ü. Go: `package main` içindeki `func main`. |
 | `ScheduledJob` | `@<x>.task`, `@shared_task`, `cron.schedule(ifade, handler)`, Go `<x>.AddFunc(spec, handler)` (robfig/cron). |
-| `PublicPackageExport` | Paket giriş dosyalarının export'ları: `package.json` `main`/`module`/`exports` (kaynak dosyaya çözümlenmiş), Python üst düzey paketin `__init__.py`'si. **Her modülün her export'u giriş noktası değildir**; aksi halde kütüphanelerde risk skoru her PR'da 100'e doyardı. |
+| `PublicPackageExport` | Paket giriş dosyalarının export'ları: `package.json` `main`/`module`/`exports` (kaynak dosyaya çözümlenmiş), Python üst düzey paketin `__init__.py`'si, Go'da bir `go.mod`'un dizinindeki paket (`package main` değilse). **Her modülün her export'u giriş noktası değildir**; aksi halde kütüphanelerde risk skoru her PR'da 100'e doyardı. |
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
 
 **Uygulama ayrıntıları**
 - `package.json` (kökte veya alt dizinlerde): `bin` dosyalarının `<module>`'ü `Main`; `main`/`module`/`exports` (iç içe koşullu export nesneleri dahil tüm metin değerleri) dosyalarının export'ları `PublicPackageExport`. Derleme çıktısı yolları kaynağa çevrilir: önce yolun kendisi ve uzantısız hali TS sırasıyla denenir, sonra `dist/`, `distribution/`, `lib/`, `build/` veya `out/` öneki (ve hemen ardından gelen bir `esm/`, `cjs/`, `mjs/` ya da `types/` klasörü) `src/` veya `source/` ile değiştirilir (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`). Giriş dosyaları, onların `export *` ile ulaştığı dosyalar ve tüm `PublicPackageExport` sembolleri §6.7'deki paket API'sini oluşturur. Giriş dosyasının re-export'ları izlenir: `export * from` ile açılan hedef dosyanın export'ları ve `export { x } from` ile açılan semboller de `PublicPackageExport` olur.
+- Go: bir modülün kök dizinindeki test dışı dosyaların export edilmiş üst düzey adları `PublicPackageExport` olur.
 - Python üst düzey paketi, bir kaynak kökünün hemen altındaki `__init__.py`'dir. Onun üst düzey export'ları ve `_` ile başlamayan import bağlamalarının çözüldüğü semboller `PublicPackageExport` olur (`from .pricing import total` → `pricing.total`).
 - `[entry_points] files` glob'una uyan dosyanın `<module>`'ü ve export'ları; `decorators` (ör. `app.route`) ile süslenen tanım; `call_patterns` (ör. `app.get`) çağrısına son argüman olarak geçen handler (ad ise çözülür, satır içi fonksiyonsa çağrıyı içeren sembol) `Configured` olur.
 - Bir düğüm birden çok kurala uyarsa ilk atanan tür kalır (dil ipuçları, yapılandırılmış kurallar, `package.json`, Python paketleri sırasıyla).
@@ -1051,7 +1068,7 @@ Tüm hesap **tamsayı aritmetiğiyle** yapılır (platformlar arası kayan nokta
 ## 8. Çoklu Dil Desteği Stratejisi
 
 - **Faz 1 dilleri:** TypeScript/TSX/JavaScript (`tree-sitter-typescript` iki dil + `tree-sitter-javascript`; düğüm türleri büyük ölçüde ortak olduğundan tek adaptör ailesi) ve Python (`tree-sitter-python`).
-- **Go** (`tree-sitter-go`, Faz 7): ayrıştırıcı, kanonikleştirme ve diff kuralları tamam; çağrı grafiği Go paketlerini henüz çözümlemiyor (import'lar çözümsüz kalır, paket içi çağrılar `Heuristic`'tir). Faz 7b bunu ekler: `go.mod` modül yolları, dizin olarak paket ve bir paketin dosyaları arasındaki çağrılar için `SameModule`.
+- **Go** (`tree-sitter-go`, Faz 7): ayrıştırıcı, kanonikleştirme, diff kuralları ve çağrı grafiği (§7.2, §7.3): `go.mod` modül yolları, dizin olarak paket, bir paketin dosyaları arasındaki çağrılar için `SameModule`, import üzerinden `Exact`.
 - **Sonraki genişleme dilleri:** Rust, Java. Paket kapsamlı dillerde (Go, Java) aynı paket içi çözümleme `SameModule`'dür.
 - **Tree-sitter sürüm uyumu:** Gramer crate'leri, çekirdek `tree-sitter` crate'inin desteklediği ABI aralığında olmalıdır; sürümler workspace'te birlikte sabitlenir ve bir smoke test her gramerin yüklendiğini doğrular.
 - **AST dışı dosyalar:** Markdown, YAML, JSON ve desteklenmeyen diller sessizce atlanmaz; raporda "AST dışı dosyalar" bölümünde satır istatistikleriyle şeffaf biçimde listelenir.
@@ -1434,7 +1451,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 ### Faz 7 — Go
 - **Yapılacaklar:** Dördüncü dil olarak Go, iki adımda. 7a: gramer, adaptör (kanonikleştirme, tanımlar, referanslar, imzalar, giriş noktası ipuçları), dosya politikası ve diff kuralları (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: çağrı grafiği (`go.mod` ile modül çözümleme, dizin olarak paket, `SameModule` kenarları, `internal/` dizinleri için paket API kuralı), ardından bir gofmt korpusu ve regresyon setine Go PR'ları.
 - **Kabul kriteri:** Yalnızca gofmt değişiklikleri `Cosmetic`'tir; §6.7 ve §6.8'deki Go API kuralları testlerle kapsanır; tarayıcı eklentisinin WASM'ı derlenmeye devam eder; 7b'de başka paketlerdeki çağırıcılar import'lar üzerinden bulunur.
-- **Durum:** 7a tamam. `tree-sitter-go` harici tarayıcısı (scanner) olmayan saf C'dir ve WASM modülü onunla derlenir. Testler: `blastree-ast/tests/equivalence.rs` ve `extraction.rs` içindeki Go durumları, `go_api` diff senaryosu ve `signature.rs` içindeki Go imza kuralları.
+- **Durum:** 7a tamam. `tree-sitter-go` harici tarayıcısı (scanner) olmayan saf C'dir ve WASM modülü onunla derlenir. Testler: `blastree-ast/tests/equivalence.rs` ve `extraction.rs` içindeki Go durumları, `go_api` diff senaryosu ve `signature.rs` içindeki Go imza kuralları. 7b'nin çağrı grafiği tamam: `go_module` graph senaryosu paketler arası import'ları, bir paketin dosyaları arasındaki çağrıları, alıcıları, harici bir test paketini, derleme varyantlarını, bir nokta import'unu, başka bir paketten hâlâ çağrılan silinmiş bir export edilmiş fonksiyonu, `internal/` kuralını ve modül kökünün açık API'sini kapsar; `go.mod` ayrıştırıcısı `resolve.rs` içinde bir birim testidir. gofmt korpusu ve regresyon setinin Go PR'ları hâlâ açık.
 
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
@@ -1508,4 +1525,4 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - Fonksiyon ↔ metot dönüşümlerinin (sınıfa taşıma) taşıma olarak tanınması.
 - Artımlı (incremental) parse önbelleği.
 - Diğer diller: Rust, Java.
-- Go: imzalarda alıcı (`T` ↔ `*T`) ve tip parametresi değişiklikleri; export edilen paket seviyesi `var`/`const`'ların API sayılması; gofmt'nin `-s` sadeleştirmeleri (`[]T{T{1}}` = `[]T{{1}}`).
+- Go: imzalarda alıcı (`T` ↔ `*T`) ve tip parametresi değişiklikleri; export edilen paket seviyesi `var`/`const`'ların API sayılması; gofmt'nin `-s` sadeleştirmeleri (`[]T{T{1}}` = `[]T{{1}}`); değişkenler üzerindeki metot çağrıları için tip çıkarımı (`e := &Engine{}; e.Total()` `Heuristic`'tir); derleme kısıtlarının değerlendirilmesi; `go.work` ve `vendor/` dizinleri.
