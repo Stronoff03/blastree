@@ -1,5 +1,5 @@
 // Runs Blastree on a fixed set of real, merged pull requests from open source
-// TypeScript/JavaScript and Python projects (SPEC §12.6). Each pull request
+// TypeScript/JavaScript, Python and Go projects (SPEC §12.6). Each pull request
 // is a single commit on the default branch: base = its parent, head = it.
 //
 //   node scripts/regression.mjs --work <dir> --blastree <path to blastree>
@@ -26,11 +26,30 @@ export const PULL_REQUESTS = [
   { repo: "psf/requests", sha: "84d10f0b" },
   { repo: "pallets/click", sha: "73e1550" },
   { repo: "python-attrs/attrs", sha: "c9efbf1" },
+  { repo: "go-chi/chi", sha: "ae6be74" },
+  { repo: "go-chi/chi", sha: "5ac7a82" },
+  { repo: "go-chi/chi", sha: "be60b2e" },
+  { repo: "go-chi/chi", sha: "51c977c" },
+  { repo: "spf13/cobra", sha: "117698a" },
+  { repo: "gin-gonic/gin", sha: "488f8c3" },
+  { repo: "gin-gonic/gin", sha: "c79f5d4" },
+  { repo: "gin-gonic/gin", sha: "e3118cc" },
+  { repo: "gin-gonic/gin", sha: "3ab698d" },
+  { repo: "gin-gonic/gin", sha: "1d5b9ba" },
+  { repo: "uber-go/zap", sha: "4892335" },
+  { repo: "uber-go/zap", sha: "11a750e" },
+  { repo: "labstack/echo", sha: "07b3c4a" },
+  { repo: "stretchr/testify", sha: "b50b016" },
+  { repo: "stretchr/testify", sha: "1ee798c" },
   // Pull requests that break the public API on purpose: Blastree must flag them.
   { repo: "pmndrs/zustand", sha: "34bf82b" },
   { repo: "pmndrs/zustand", sha: "943af08" },
   { repo: "encode/httpx", sha: "8752e26" },
   { repo: "python-attrs/attrs", sha: "c422bf8" },
+  { repo: "uber-go/zap", sha: "7db06bc" },
+  { repo: "spf13/cobra", sha: "0960ff7" },
+  { repo: "spf13/cobra", sha: "b84ef40" },
+  { repo: "sirupsen/logrus", sha: "897f3dd" },
 ];
 
 function option(name) {

@@ -81,17 +81,20 @@ impl LanguageAdapter for GoAdapter {
         tree_sitter_go::LANGUAGE.into()
     }
 
-    fn treatment(&self, node: &Node<'_>, _source: &[u8]) -> NodeTreatment {
+    fn treatment(&self, node: &Node<'_>, source: &[u8]) -> NodeTreatment {
         let kind = node.kind();
         if kind == "comment" {
             return NodeTreatment::Trivia(TriviaKind::Comment);
         }
         if !node.is_named() {
-            return if DELIMITERS.contains(&kind) {
+            return if DELIMITERS.contains(&kind) || is_blank_range_token(node, source) {
                 NodeTreatment::Drop
             } else {
                 NodeTreatment::Keep
             };
+        }
+        if let Some(treatment) = simplified(node, source) {
+            return treatment;
         }
         match kind {
             "interpreted_string_literal"
@@ -266,6 +269,224 @@ fn is_type_annotation(node: &Node<'_>) -> bool {
     let is_field = |name: &str| parent.child_by_field_name(name) == Some(*node);
     (TYPED_KINDS.contains(&parent.kind()) && is_field("type"))
         || (FUNCTION_KINDS.contains(&parent.kind()) && is_field("result"))
+}
+
+// ---------------------------------------------------------------------------
+// Equivalent spellings (gofmt and `gofmt -s`)
+// ---------------------------------------------------------------------------
+
+/// How deep [`literal_type`] follows nested composite literals whose types
+/// are elided; deeper literals keep their written type.
+const MAX_LITERAL_NESTING: usize = 32;
+
+/// Treatments that give the spellings gofmt and `gofmt -s` rewrite the same
+/// tree as their rewritten form (SPEC §6.2):
+///
+/// - a lone unnamed result in parentheses, `func f() (int)`, is `int`;
+/// - `T{...}` as an element, key or value of a composite literal whose
+///   element, key or value type is `T` is `{...}`, and `&T{...}` where it is
+///   `*T` is `{...}` as well;
+/// - `s[a:len(s)]` is `s[a:]`;
+/// - `for x, _ = range v` is `for x = range v`, and `for _ = range v` is
+///   `for range v`.
+///
+/// Like gofmt, the composite literal rule only looks at the syntax: it
+/// applies when the outer literal's type is written as an array, slice or
+/// map type, or is itself elided inside such a literal.
+fn simplified(node: &Node<'_>, source: &[u8]) -> Option<NodeTreatment> {
+    let parent = node.parent()?;
+    match node.kind() {
+        "parameter_list" if is_lone_result(node) => Some(NodeTreatment::Unwrap),
+        "parameter_declaration" if parent.kind() == "parameter_list" && is_lone_result(&parent) => {
+            Some(NodeTreatment::Unwrap)
+        }
+        "composite_literal" if is_elidable_literal(node, source) => {
+            Some(NodeTreatment::UnwrapField("body"))
+        }
+        "unary_expression"
+            if is_address_of(node)
+                && node.child_by_field_name("operand").is_some_and(|o| {
+                    o.kind() == "composite_literal" && is_elidable_literal(&o, source)
+                }) =>
+        {
+            Some(NodeTreatment::UnwrapField("operand"))
+        }
+        "call_expression" if is_redundant_len(node, source) => Some(NodeTreatment::Drop),
+        "expression_list" if is_range_left(node) && all_blank(node, source) => {
+            Some(NodeTreatment::Drop)
+        }
+        _ if parent.kind() == "expression_list"
+            && is_range_left(&parent)
+            && parent.named_child(1).as_ref() == Some(node)
+            && is_blank(node, source) =>
+        {
+            Some(NodeTreatment::Drop)
+        }
+        _ => None,
+    }
+}
+
+/// A function's result list with a single unnamed type: `(int)`.
+fn is_lone_result(list: &Node<'_>) -> bool {
+    let Some(function) = list.parent() else {
+        return false;
+    };
+    if !FUNCTION_KINDS.contains(&function.kind())
+        || function.child_by_field_name("result").as_ref() != Some(list)
+    {
+        return false;
+    }
+    let mut cursor = list.walk();
+    let mut decls = list.named_children(&mut cursor).filter(|c| !c.is_extra());
+    matches!(
+        (decls.next(), decls.next()),
+        (Some(decl), None)
+            if decl.kind() == "parameter_declaration" && decl.child_by_field_name("name").is_none()
+    )
+}
+
+fn is_address_of(unary: &Node<'_>) -> bool {
+    unary.child_by_field_name("operator").map(|o| o.kind()) == Some("&")
+}
+
+/// Two types written the same way, ignoring whitespace.
+fn same_type(a: &Node<'_>, b: &Node<'_>, source: &[u8]) -> bool {
+    let text = |n: &Node<'_>| -> String {
+        n.utf8_text(source)
+            .unwrap_or_default()
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect()
+    };
+    text(a) == text(b)
+}
+
+/// `T{...}` where the enclosing literal already says the type is `T`, or
+/// `&T{...}` (the literal is the operand of `&`) where it says `*T`.
+fn is_elidable_literal(literal: &Node<'_>, source: &[u8]) -> bool {
+    let Some(ty) = literal.child_by_field_name("type") else {
+        return false;
+    };
+    let address = literal
+        .parent()
+        .filter(|p| p.kind() == "unary_expression" && is_address_of(p));
+    let position = address.unwrap_or(*literal);
+    let Some(mut expected) = element_type(&position, source, 0) else {
+        return false;
+    };
+    if address.is_some() {
+        match (expected.kind(), expected.named_child(0)) {
+            ("pointer_type", Some(inner)) => expected = inner,
+            _ => return false,
+        }
+    }
+    same_type(&ty, &expected, source)
+}
+
+/// The type a value in a composite literal must have, when the syntax says
+/// it: the element type of an array or slice literal, the key or value type
+/// of a map literal.
+fn element_type<'t>(value: &Node<'t>, source: &[u8], depth: usize) -> Option<Node<'t>> {
+    let element = value.parent().filter(|e| e.kind() == "literal_element")?;
+    let parent = element.parent()?;
+    let (list, slot) = if parent.kind() == "keyed_element" {
+        let is_value = parent.child_by_field_name("value") == Some(element);
+        (parent.parent()?, if is_value { "value" } else { "key" })
+    } else {
+        (parent, "value")
+    };
+    let container = literal_type(&list, source, depth)?;
+    match (container.kind(), slot) {
+        ("array_type" | "slice_type" | "implicit_length_array_type", "value") => {
+            container.child_by_field_name("element")
+        }
+        ("map_type", slot) => container.child_by_field_name(slot),
+        _ => None,
+    }
+}
+
+/// The type of a `{...}` literal value: written on its composite literal,
+/// or elided and implied by the enclosing literal (dereferenced for `*T`).
+fn literal_type<'t>(list: &Node<'t>, source: &[u8], depth: usize) -> Option<Node<'t>> {
+    if list.kind() != "literal_value" || depth >= MAX_LITERAL_NESTING {
+        return None;
+    }
+    let parent = list.parent()?;
+    match parent.kind() {
+        "composite_literal" => parent.child_by_field_name("type"),
+        "literal_element" => {
+            let ty = element_type(list, source, depth + 1)?;
+            if ty.kind() == "pointer_type" {
+                ty.named_child(0)
+            } else {
+                Some(ty)
+            }
+        }
+        _ => None,
+    }
+}
+
+/// The `len(s)` in `s[a:len(s)]`.
+fn is_redundant_len(call: &Node<'_>, source: &[u8]) -> bool {
+    let Some(slice) = call.parent().filter(|p| p.kind() == "slice_expression") else {
+        return false;
+    };
+    if slice.child_by_field_name("end").as_ref() != Some(call)
+        || slice.child_by_field_name("capacity").is_some()
+    {
+        return false;
+    }
+    let text = |n: Node<'_>| n.utf8_text(source).unwrap_or_default();
+    let Some(operand) = slice
+        .child_by_field_name("operand")
+        .filter(|o| o.kind() == "identifier")
+    else {
+        return false;
+    };
+    let is_len = call
+        .child_by_field_name("function")
+        .is_some_and(|f| f.kind() == "identifier" && text(f) == "len");
+    let Some(arguments) = call.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = arguments.walk();
+    let args: Vec<Node<'_>> = arguments
+        .named_children(&mut cursor)
+        .filter(|a| !a.is_extra())
+        .collect();
+    is_len
+        && matches!(args.as_slice(), [arg] if arg.kind() == "identifier" && text(*arg) == text(operand))
+}
+
+/// The `x, _` list on the left of a `for ... range`.
+fn is_range_left(list: &Node<'_>) -> bool {
+    list.parent().is_some_and(|p| {
+        p.kind() == "range_clause" && p.child_by_field_name("left").as_ref() == Some(list)
+    })
+}
+
+fn is_blank(node: &Node<'_>, source: &[u8]) -> bool {
+    matches!(node.kind(), "identifier" | "blank_identifier")
+        && node.utf8_text(source).unwrap_or_default() == "_"
+}
+
+fn all_blank(list: &Node<'_>, source: &[u8]) -> bool {
+    let mut cursor = list.walk();
+    let mut items = list
+        .named_children(&mut cursor)
+        .filter(|c| !c.is_extra())
+        .peekable();
+    items.peek().is_some() && items.all(|c| is_blank(&c, source))
+}
+
+/// The `=` or `:=` of `for _ = range v`, which goes with the blank list.
+fn is_blank_range_token(token: &Node<'_>, source: &[u8]) -> bool {
+    matches!(token.kind(), "=" | ":=")
+        && token.parent().is_some_and(|p| {
+            p.kind() == "range_clause"
+                && p.child_by_field_name("left")
+                    .is_some_and(|l| all_blank(&l, source))
+        })
 }
 
 /// Go exports a name by starting it with an upper-case letter.

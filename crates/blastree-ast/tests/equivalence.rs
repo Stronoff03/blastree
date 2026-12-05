@@ -391,6 +391,33 @@ fn go_equivalent_spellings() {
     for (a, b) in bodies {
         assert_same(LanguageId::Go, &go_func(a), &go_func(b));
     }
+    // `gofmt -s` rewrites.
+    let simplified = [
+        ("x := []T{T{1}, T{2}}", "x := []T{{1}, {2}}"),
+        ("x := [...]T{T{1}}", "x := [...]T{{1}}"),
+        ("x := [2][]int{[]int{1}}", "x := [2][]int{{1}}"),
+        ("x := []*T{&T{1}}", "x := []*T{{1}}"),
+        ("x := map[K]V{K{1}: V{2}}", "x := map[K]V{{1}: {2}}"),
+        (
+            r#"x := map[string][]T{"a": []T{T{1}}}"#,
+            r#"x := map[string][]T{"a": {{1}}}"#,
+        ),
+        ("x := [][]*T{[]*T{&T{}}}", "x := [][]*T{{{}}}"),
+        (
+            "x := []map[K]V{map[K]V{K{}: V{}}}",
+            "x := []map[K]V{{{}: {}}}",
+        ),
+        ("x := []pkg.T{pkg.T{}}", "x := []pkg.T{{}}"),
+        ("x := []T{2: T{}}", "x := []T{2: {}}"),
+        ("x := s[a:len(s)]", "x := s[a:]"),
+        ("x := s[:len(s)]", "x := s[:]"),
+        ("for i, _ := range v {\n}", "for i := range v {\n}"),
+        ("for _ = range v {\n}", "for range v {\n}"),
+        ("for _, _ = range v {\n}", "for range v {\n}"),
+    ];
+    for (a, b) in simplified {
+        assert_same(LanguageId::Go, &go_func(a), &go_func(b));
+    }
     let files = [
         (
             "package p\n\nimport \"fmt\"\n",
@@ -407,6 +434,14 @@ fn go_equivalent_spellings() {
         (
             "package p\n\ntype T struct{ A, B int }\n",
             "package p\n\ntype T struct {\n\tA, B int\n}\n",
+        ),
+        (
+            "package p\n\nfunc F() (int) { return 0 }\n",
+            "package p\n\nfunc F() int { return 0 }\n",
+        ),
+        (
+            "package p\n\ntype I interface{ M() (error) }\n",
+            "package p\n\ntype I interface{ M() error }\n",
         ),
     ];
     for (a, b) in files {
@@ -435,6 +470,21 @@ fn go_different_meanings() {
         ("var x []int", "var x [2]int"),
         ("p := &T{}", "p := T{}"),
         ("go g()", "defer g()"),
+        // `gofmt -s` leaves these alone: the types differ, or the syntax
+        // does not say what the element type is.
+        ("x := []any{T{}}", "x := []any{{}}"),
+        ("x := []T{U{}}", "x := []T{{}}"),
+        ("x := []*T{T{}}", "x := []*T{{}}"),
+        ("x := []T{&T{}}", "x := []T{{}}"),
+        ("x := S{T{}}", "x := S{{}}"),
+        ("x := map[K]V{V{}: K{}}", "x := map[K]V{{}: {}}"),
+        ("x := s[a:len(t)]", "x := s[a:]"),
+        ("x := s.f[a:len(s.f)]", "x := s.f[a:]"),
+        ("x := s[a:len(s):len(s)]", "x := s[a::len(s)]"),
+        ("x := s[a:cap(s)]", "x := s[a:]"),
+        ("for _, v := range s {\n}", "for v := range s {\n}"),
+        ("for i, _ := range s {\n}", "for _, i := range s {\n}"),
+        ("for i := range s {\n}", "for range s {\n}"),
     ];
     for (a, b) in bodies {
         assert_differ(LanguageId::Go, &go_func(a), &go_func(b));
@@ -456,6 +506,14 @@ fn go_different_meanings() {
         (
             "package p\n\nfunc (t T) M() {}\n",
             "package p\n\nfunc (t *T) M() {}\n",
+        ),
+        (
+            "package p\n\nfunc F() (n int) { return }\n",
+            "package p\n\nfunc F() int { return }\n",
+        ),
+        (
+            "package p\n\nfunc F(int) {}\n",
+            "package p\n\nfunc F() int {}\n",
         ),
     ];
     for (a, b) in files {

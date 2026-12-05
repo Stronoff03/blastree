@@ -334,6 +334,7 @@ pub enum NodeTreatment {
     Keep,      // Normal node
     Drop,      // Meaningless delimiter token: `,` `;` `(` `)` `{` `}` `[` `]` ...
     Unwrap,    // Replaced by its single child: redundant grouping parentheses
+    UnwrapField(&'static str), // Replaced by its child in this field, the rest dropped: `[]T{T{}}` -> `[]T{{}}`
     Atomic,    // Subtree reduced to one leaf: string, number, regex
     Trivia,    // Cosmetic channel outside the hash: comment, docstring
 }
@@ -735,8 +736,12 @@ In tree-sitter, string literals are not leaves (they have `string_fragment`, `es
 | Go `import "a"` vs `import ("a")`; `var x int` vs `var (x int)` | A bare import or variable spec is hashed inside a synthetic `import_spec_list` / `var_spec_list`, like the grouped form. (`const` and `type` groups already have the same shape.) |
 | Go import order: `import ("os"; "fmt")` vs `import ("fmt"; "os")` | The specs of an import list are an unordered set (gofmt sorts them anyway). |
 | Go `for ;; {}` vs `for {}`; a stray `;` | An empty `for_clause` and an `empty_statement` are dropped. |
+| Go `func f() (int)` vs `func f() int` | A result list holding a single unnamed type is replaced by that type (`Unwrap`). A named result, `(n int)`, is kept. |
+| `gofmt -s`: `[]T{T{1}}` vs `[]T{{1}}`; `[]*T{&T{1}}` vs `[]*T{{1}}`; `map[K]V{K{1}: V{2}}` vs `map[K]V{{1}: {2}}` | `UnwrapField("body")`: a composite literal written as an element, key or value of an array, slice or map literal is replaced by its `{...}` body when its type is written the same way (whitespace ignored) as the element, key or value type. The outer literal's type is read from its own text, or, when it is itself elided, from the literal around it. For `&T{...}` the expected type must be `*T`, and the `&` goes too (`UnwrapField("operand")`). Like gofmt, the rule only reads the syntax: `S{T{}}` with a struct type `S`, or `[]any{T{}}`, keeps its `T`. |
+| `gofmt -s`: `s[a:len(s)]` vs `s[a:]` | The end of a slice expression is dropped when it is `len(s)`, `s` is the sliced identifier itself and there is no capacity. `s.f[a:len(s.f)]` is kept, as gofmt keeps it. |
+| `gofmt -s`: `for x, _ = range v` vs `for x = range v`; `for _ = range v` vs `for range v` | A blank second variable of a `range` clause is dropped; an all-blank left side is dropped with its `=` or `:=`. |
 
-> **Limit:** these rules cover the common transformations of Prettier, Black and gofmt; a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier/Black output (§12); for gofmt there are equivalence tests so far, not yet a corpus.
+> **Limit:** these rules cover the common transformations of Prettier, Black and gofmt (with and without `-s`); a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier, Black and gofmt output (§12).
 
 ### 6.3. Merkle Hash
 
@@ -748,7 +753,7 @@ inner node: H = blake3( 0x01 || u32_le(len(kind)) || kind || u32_le(n) || H(chil
 ```
 
 - `kind` is the **text** of `canonical_kind`, not the numeric `kind_id`: grammars of the same family (TS, TSX, JS) have different `kind_id`s, and moves from `.ts` to `.tsx` must still match.
-- `Trivia` and `Drop` nodes do not enter the hash; an `Unwrap` node is replaced by its child; an `Atomic` node enters as a leaf with its canonical label.
+- `Trivia` and `Drop` nodes do not enter the hash; an `Unwrap` node is replaced by its child, an `UnwrapField` node by its child in that field; an `Atomic` node enters as a leaf with its canonical label.
 - Symbol names (identifiers) are part of the hash; a rename changes the hash and is caught by bottom-up matching (§6.4).
 
 **Result:** the subtree hash stays the same when a function moves 200 lines down, is split from one line into five, or changes its comments, quote style or trailing commas.
@@ -1414,18 +1419,20 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
    - A Python parameter renamed → `BreakingApi`; a TS parameter renamed → `Structural`
    - A condition inverted → `Behavioral` + `ConditionChanged` evidence
    - A docstring change → `Cosmetic`; import order → `Cosmetic`
-   - A file run through Prettier/Black → entirely `Cosmetic`
+   - A file run through Prettier, Black or gofmt (also `gofmt -s`) → entirely `Cosmetic`
    - A dynamic call → `Heuristic`; an import through a barrel → `SameModule`; JSX usage → an edge
-3. **Formatter corpus:** the cosmetic detection rate is measured on real Prettier and Black output (generated offline and committed); the target is 100%.
-   - `tests/fixtures/formatters/src` holds seven hand-written TS, TSX, JS and Python files in a messy style. Each is run through Prettier or Black with two option sets (`scripts/format-corpus.mjs`; tool versions and options in that folder's README).
-   - `crates/blastree-diff/tests/formatters.rs` diffs every pair of versions (21 pairs): every change must be `Cosmetic`, and no line may count as semantic.
+3. **Formatter corpus:** the cosmetic detection rate is measured on real Prettier, Black and gofmt output (generated offline and committed); the target is 100%.
+   - `tests/fixtures/formatters/src` holds ten hand-written TS, TSX, JS, Python and Go files in a messy style. Each is run through Prettier, Black or gofmt with two option sets; for gofmt, which has no style options, they are plain `gofmt` and `gofmt -s` (`scripts/format-corpus.mjs`; tool versions and options in that folder's README).
+   - `crates/blastree-diff/tests/formatters.rs` diffs every pair of versions (30 pairs): every change must be `Cosmetic`, and no line may count as semantic.
    - Its first run found 27 false findings. They led to the rules for `{" "}` in JSX, `new Foo`, stray `;`, leading `|`/`&`, `class A():` (§6.2e), and to comparing signature types by hash (§6.8). The rate is now 100%.
+   - The Go files' first run found 22 false findings: plain gofmt drops the parentheses of a lone result type (`func f() (int)`), and `gofmt -s` rewrites composite literals, `len` slice ends and blank `range` variables. That led to the Go rules at the end of §6.2e, and to the `UnwrapField` treatment. Number prefixes, import order, semicolons and alignment were already equivalent.
 4. **Determinism test:** the same analysis runs twice, and on Linux and Windows; the outputs must be byte-for-byte equal. The end-to-end tests (`crates/blastree-cli/tests/analyze.rs`) set up real git repositories under `CARGO_TARGET_TMPDIR`: base is committed to `main`, head to `feature`; author, date and git configuration are fixed (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), so commit SHAs and snapshots are the same on every machine. Files are written anew rather than with `fs::copy`: on Windows a copy keeps the source file's modification time, and a same-sized change then looks unchanged to the git index.
 5. **Schema validation:** the SARIF output is validated against the official 2.1.0 schema, the JSON output against the `schema_version: 1` contract.
-6. **Real pull request regression set:** at least 10 real refactoring/bug fix pull requests from open source TypeScript and Python repositories; the false positive rate is measured. Target: a `BreakingApi` false positive rate < 5%.
+6. **Real pull request regression set:** at least 10 real refactoring/bug fix pull requests from open source TypeScript and Python repositories (and Go, since Phase 7); the false positive rate is measured. Target: a `BreakingApi` false positive rate < 5%.
    - `scripts/regression.mjs` runs 12 ordinary pull requests and 4 intentional breaks from 8 projects (ky, zustand, commander.js, axios, httpx, requests, click, attrs). The verdicts are in [`regression.md`](regression.md); the script needs network access, so it does not run in CI.
    - The first run gave 8 `BreakingApi` findings on the ordinary pull requests, all false positives: exports of internal modules. That led to the package API rule (§6.7).
    - Final run: 5 findings over the 16 pull requests, all correct (0% false positives), and every intentional break is caught.
+   - Go (Phase 7b): 15 ordinary pull requests and 4 intentional breaks from 7 projects (chi, cobra, gin, zap, echo, testify, logrus). The ordinary ones give no `BreakingApi` finding; an exported function deleted under `internal/` is demoted by the package API rule. The 4 breaks give 11 findings, all correct. The whole set is now 35 pull requests from 15 projects, with 0% false positives.
 7. **Performance benchmark (`criterion`):** synthetic repositories of 100 and 500 files; the target is in §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) generates the repositories in memory: ¾ TypeScript and ¼ Python, each file importing from three earlier modules, with eight functions and a class. 5% of the files change (an operator and an added statement). It runs the whole `blastree analyze` pipeline except git: parsing the unchanged files, then parse, diff, call graph, blast radius and risk.
    - First measurement (Intel i7-11800H, Windows): 500 files in 130 ms with all 16 threads, 0.31 s with 4 threads (`RAYON_NUM_THREADS=4`, close to the runner's 4 vCPU); 100 files in 31 ms / 56 ms.
@@ -1482,7 +1489,7 @@ The phases are implemented in order; each phase is committed once its acceptance
 ### Phase 7 — Go
 - **Work:** Go as the fourth language, in two steps. 7a: the grammar, the adapter (canonicalization, definitions, references, signatures, entry point hints), the file policy and the diff rules (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: the call graph (module resolution with `go.mod`, a package as a directory, `SameModule` edges, the package API rule for `internal/` directories), then a gofmt corpus and Go pull requests in the regression set.
 - **Acceptance criteria:** gofmt-only changes are `Cosmetic`; the Go API rules of §6.7 and §6.8 are covered by tests; the browser extension's WASM still builds; in 7b, callers in other packages are found through imports.
-- **Status:** 7a is done. `tree-sitter-go` is pure C with no external scanner, and the WASM module builds with it. Tests: Go cases in `blastree-ast/tests/equivalence.rs` and `extraction.rs`, the diff scenario `go_api`, and Go signature rules in `signature.rs`. The call graph of 7b is done: the graph scenario `go_module` covers imports between packages, calls between the files of a package, receivers, an external test package, build variants, a dot import, a deleted exported function still called from another package, the `internal/` rule and the module root's public API; the `go.mod` parser is a unit test in `resolve.rs`. The gofmt corpus and the Go pull requests of the regression set are still open.
+- **Status:** 7a is done. `tree-sitter-go` is pure C with no external scanner, and the WASM module builds with it. Tests: Go cases in `blastree-ast/tests/equivalence.rs` and `extraction.rs`, the diff scenario `go_api`, and Go signature rules in `signature.rs`. The call graph of 7b is done: the graph scenario `go_module` covers imports between packages, calls between the files of a package, receivers, an external test package, build variants, a dot import, a deleted exported function still called from another package, the `internal/` rule and the module root's public API; the `go.mod` parser is a unit test in `resolve.rs`. The gofmt corpus (§12.3) and the Go pull requests of the regression set (§12.6) are done too, so Phase 7 is complete.
 
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
@@ -1556,4 +1563,4 @@ The phases are implemented in order; each phase is committed once its acceptance
 - Recognizing function ↔ method conversions (moving into a class) as moves.
 - An incremental parse cache.
 - More languages: Rust, Java.
-- Go: receiver (`T` ↔ `*T`) and type parameter changes in signatures; exported package-level `var`/`const` as API; gofmt's `-s` simplifications (`[]T{T{1}}` = `[]T{{1}}`); type inference for method calls on variables (`e := &Engine{}; e.Total()` is `Heuristic`); evaluating build constraints; `go.work` and `vendor/` directories.
+- Go: receiver (`T` ↔ `*T`) and type parameter changes in signatures; exported package-level `var`/`const` as API; type inference for method calls on variables (`e := &Engine{}; e.Total()` is `Heuristic`); evaluating build constraints; `go.work` and `vendor/` directories.

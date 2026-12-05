@@ -128,6 +128,26 @@ pub(crate) fn build_arena(
                     continue;
                 }
             }
+            NodeTreatment::UnwrapField(name) => {
+                if let Some(inner) = node.child_by_field_name(name) {
+                    let mut cursor = node.walk();
+                    trivia.extend(
+                        node.named_children(&mut cursor)
+                            .filter(|c| c.is_extra())
+                            .map(|c| Trivia {
+                                kind: TriviaKind::Comment,
+                                span: Span::of(&c),
+                            }),
+                    );
+                    stack.push(Pending {
+                        node: inner,
+                        parent,
+                        field,
+                        depth,
+                    });
+                    continue;
+                }
+            }
             NodeTreatment::Keep | NodeTreatment::Atomic => {}
         }
         if depth > options.max_depth {
