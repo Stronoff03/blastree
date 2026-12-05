@@ -38,7 +38,11 @@ const DEFAULT_TEST_PATTERNS: &[&str] = &[
 ];
 
 /// Build output directories whose sources usually live in `src/`.
-const BUILD_DIRS: &[&str] = &["dist/", "lib/", "build/", "out/"];
+const BUILD_DIRS: &[&str] = &["dist/", "distribution/", "lib/", "build/", "out/"];
+/// Where `package_source` looks for the source of a build output path.
+const SOURCE_DIRS: &[&str] = &["src/", "source/"];
+/// Format folders inside a build directory (`dist/esm/index.js`).
+const FORMAT_DIRS: &[&str] = &["esm/", "cjs/", "mjs/", "types/"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct NodeInfo {
@@ -61,6 +65,16 @@ pub struct CallGraph {
     pub(crate) dangling: BTreeMap<SymbolKey, Vec<Location>>,
     /// File -> symbols it imports directly.
     pub(crate) imports: BTreeMap<String, BTreeSet<SymbolKey>>,
+    /// Package API (SPEC §7.6): every symbol a package entry exposes, even
+    /// when the node already has another entry point kind.
+    pub(crate) public_api: BTreeSet<SymbolKey>,
+    /// Files whose every export is package API: entry files, and files they
+    /// re-export with `export *`.
+    pub(crate) public_files: BTreeSet<String>,
+    /// Directories of `package.json` files with at least one entry found.
+    pub(crate) package_roots: BTreeSet<String>,
+    /// Test file patterns, for paths that have no node (deleted symbols).
+    tests: GlobSet,
     pub unresolved_dynamic_calls: u32,
     pub unresolved_imports: u32,
     pub warnings: Vec<String>,
@@ -108,6 +122,11 @@ impl CallGraph {
 
     pub fn is_test_file(&self, key: &SymbolKey) -> bool {
         self.index.get(key).is_some_and(|&i| self.nodes[i].is_test)
+    }
+
+    /// Whether `path` matches the test file patterns (SPEC §7.6).
+    pub fn is_test_path(&self, path: &str) -> bool {
+        self.tests.is_match(path)
     }
 
     pub(crate) fn node(&self, key: &SymbolKey) -> Option<usize> {
@@ -315,6 +334,10 @@ pub fn build_graph(
         edges,
         dangling,
         imports,
+        public_api: BTreeSet::new(),
+        public_files: BTreeSet::new(),
+        package_roots: BTreeSet::new(),
+        tests,
         unresolved_dynamic_calls,
         unresolved_imports,
         warnings,
@@ -640,7 +663,8 @@ fn mark_entry_points(
             if let Some(file) = package_source(resolver, dir, &entry)
                 && let Some(index) = table.file(&file)
             {
-                public_exports(resolver, index, 0, &mut marks);
+                graph.package_roots.insert(dir.to_string());
+                public_exports(resolver, index, 0, &mut marks, &mut graph.public_files);
             }
         }
     }
@@ -655,10 +679,13 @@ fn mark_entry_points(
         if !resolver.modules.python_roots.iter().any(|r| *r == parent) {
             continue;
         }
-        public_exports(resolver, file, 0, &mut marks);
+        public_exports(resolver, file, 0, &mut marks, &mut graph.public_files);
     }
 
     for (key, kind) in marks {
+        if kind == EntryPointKind::PublicPackageExport {
+            graph.public_api.insert(key.clone());
+        }
         if let Some(&i) = graph.index.get(&key) {
             let slot = &mut graph.nodes[i].entry_point;
             if slot.is_none() {
@@ -689,10 +716,12 @@ fn public_exports(
     file: &FileIndex<'_>,
     depth: u32,
     marks: &mut Vec<(SymbolKey, EntryPointKind)>,
+    files: &mut BTreeSet<String>,
 ) {
     if depth > MAX_INDIRECTION {
         return;
     }
+    files.insert(file.path.to_string());
     let kind = EntryPointKind::PublicPackageExport;
     for def in file.exported_defs() {
         if !def.qualified_name.contains('.') {
@@ -724,7 +753,7 @@ fn public_exports(
             }) = resolver.binding_module(file, &probe)
                 && let Some(target) = resolver.table.file(&target)
             {
-                public_exports(resolver, target, depth + 1, marks);
+                public_exports(resolver, target, depth + 1, marks, files);
             }
         } else if let Some((Entity::Symbol(key), _)) = resolver.export_of(
             &ModuleRef {
@@ -832,8 +861,14 @@ fn package_source(resolver: &Resolver<'_, '_>, dir: &str, entry: &str) -> Option
         .trim_start_matches('/');
     BUILD_DIRS.iter().find_map(|build| {
         let rest = relative.strip_prefix(build)?;
-        let source = join(dir, &format!("src/{rest}"))?;
-        ts_file(&stem(&source), &exists)
+        let rest = FORMAT_DIRS
+            .iter()
+            .find_map(|f| rest.strip_prefix(f))
+            .unwrap_or(rest);
+        SOURCE_DIRS.iter().find_map(|source_dir| {
+            let source = join(dir, &format!("{source_dir}{rest}"))?;
+            ts_file(&stem(&source), &exists)
+        })
     })
 }
 

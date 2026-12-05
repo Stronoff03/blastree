@@ -1,0 +1,37 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+src/client.ts::fetchJson -> src/client.ts::request [exact]
+--- entry points ---
+src/client.ts::fetchJson: PublicPackageExport
+src/errors.ts::HttpError: PublicPackageExport
+--- changes ---
+structural updated `ClientOptions` in src/client.ts #41a7d4cfade94aac
+    - statement_deleted (structural): removed `retries: number` (not part of the package API)
+breaking_api updated `fetchJson` in src/client.ts #760ff3a5f4e35423
+    - signature_changed (structural): added `init: object`
+    - signature_changed (breaking_api): required parameter `init` added
+    - literal_changed (behavioral): added `3`
+structural updated `request` in src/client.ts #ff550c688573784d
+    - signature_changed (structural): required parameter `retries` added (not part of the package API)
+    - signature_changed (structural): `x` -> `retries`
+structural deleted `legacyHelper` in src/client.ts #d35de5b733fdf76e
+    - signature_changed (structural): `x` -> `retries`
+    - export_removed (structural): exported `legacyHelper` deleted (not part of the package API)
+breaking_api deleted `isHttpError` in src/errors.ts #6561b9f12f9dfbe3
+    - export_removed (breaking_api): exported `isHttpError` deleted
+--- blast radius ---
+src/client.ts::fetchJson #760ff3a5f4e35423
+  definite:
+  possible:
+  dangling:
+src/errors.ts::isHttpError #6561b9f12f9dfbe3
+  definite:
+  possible:
+  dangling:
+--- risk ---
+breaking_change x2: +50
+entry_point x1: +10
+score 60 (medium); unresolved dynamic calls 0, unresolved imports 0

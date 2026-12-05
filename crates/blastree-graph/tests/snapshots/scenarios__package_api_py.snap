@@ -1,0 +1,32 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+pkg/_core.py::run -> pkg/_core.py::_prepare [exact]
+tests/test_tools.py::TestTools.test_slugify -> pkg/tools.py::slugify [exact]
+--- entry points ---
+pkg/_core.py::run: PublicPackageExport
+--- changes ---
+breaking_api updated `run` in pkg/_core.py #8d2231d279ecfed7
+    - signature_changed (structural): added `retries`
+    - signature_changed (breaking_api): required parameter `retries` added
+structural deleted `helper` in pkg/_core.py #d3293b86d7c2ec49
+    - export_removed (structural): exported `helper` deleted (not part of the package API)
+breaking_api deleted `shout` in pkg/tools.py #fc39af0a58389f6b
+    - export_removed (breaking_api): exported `shout` deleted
+structural deleted `TestTools.test_shout_removed_later` in tests/test_tools.py #d9b63b95eb5118ac
+    - export_removed (structural): exported `TestTools.test_shout_removed_later` deleted (not part of the package API)
+--- blast radius ---
+pkg/_core.py::run #8d2231d279ecfed7
+  definite:
+  possible:
+  dangling:
+pkg/tools.py::shout #fc39af0a58389f6b
+  definite:
+  possible:
+  dangling:
+--- risk ---
+breaking_change x2: +50
+entry_point x1: +10
+score 60 (medium); unresolved dynamic calls 0, unresolved imports 0

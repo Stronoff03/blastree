@@ -1,0 +1,4 @@
+{
+  "name": "client-lib",
+  "main": "dist/index.js"
+}

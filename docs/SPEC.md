@@ -872,6 +872,13 @@ A change's category is the **maximum** over all the rules that match it.
 - **TS/JS:** `export function/class/const/interface/type`, `export default`, `export { a, b as c }` lists (resolved to definitions in the same file), `export * from` / `export { x } from` re-exports, CommonJS `module.exports = ...` / `exports.x = ...` (best effort).
 - **Python:** if the module has `__all__`, only the names it lists; otherwise the module-level names that do not start with `_`. Methods of exported classes that do not start with `_`, and dunder methods (`__init__`, `__call__`...), are public API too.
 
+**Package API (with a call graph):** "exported" above is per module. Inside a package, an internal module's exports are not API: nobody outside the repository can import them, and references inside it would make the change dangling (§7.4). So after the call graph is built, a `BreakingApi` change that leaves no dangling references is demoted to `Structural` when its symbol is not package API. Its breaking evidence becomes `Structural` and is marked "(not part of the package API)". A symbol is package API unless:
+- it is in a test file (§7.6);
+- it is in a Python module with a `_private` path component (`pkg/_utils.py`; `__init__.py` does not count), and no public package re-exports it;
+- it is in a TS/JS package whose `package.json` entry was mapped to a source file (§7.6), and that entry exposes neither the symbol, its class, nor its file (through `export *`).
+
+TS/JS code outside such a package (an application, or an entry that could not be mapped) keeps the module-level rule. `blastree diff` and the browser extension have no call graph, so they keep it too. The rule came from the regression set (§12.6).
+
 **Local rename rule:** all `Updated` actions inside a definition change one identifier into another. The change is `Structural`, with `LocalRename` evidence, when all of these hold:
 1. The old → new name mapping is consistent and one-to-one (bijective).
 2. Every old name is bound inside the definition: a parameter; `let/const/var`; a Python assignment target, `for` target, `except ... as`, or comprehension variable.
@@ -1022,7 +1029,7 @@ The graph is built from the head tree, but a symbol that was deleted, renamed or
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
 
 **Implementation details**
-- `package.json` (at the root or in subdirectories): the `<module>` of `bin` files is `Main`; the exports of the `main`/`module`/`exports` files (every string value, including nested conditional export objects) are `PublicPackageExport`. Build output paths are mapped back to sources: first the path itself and its extensionless form are tried in TS order, then a `dist/`, `lib/`, `build/` or `out/` prefix is replaced with `src/` (`dist/index.js` → `src/index.ts`). Re-exports of the entry file are followed: the exports of a target file opened with `export * from`, and the symbols opened with `export { x } from`, become `PublicPackageExport` as well.
+- `package.json` (at the root or in subdirectories): the `<module>` of `bin` files is `Main`; the exports of the `main`/`module`/`exports` files (every string value, including nested conditional export objects) are `PublicPackageExport`. Build output paths are mapped back to sources: first the path itself and its extensionless form are tried in TS order, then a `dist/`, `distribution/`, `lib/`, `build/` or `out/` prefix (and an `esm/`, `cjs/`, `mjs/` or `types/` folder right after it) is replaced with `src/` or `source/` (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`). The entry files, the files they reach through `export *`, and every `PublicPackageExport` symbol form the package API of §6.7. Re-exports of the entry file are followed: the exports of a target file opened with `export * from`, and the symbols opened with `export { x } from`, become `PublicPackageExport` as well.
 - A Python top-level package is an `__init__.py` directly below a source root. Its top-level exports, and the symbols its import bindings not starting with `_` resolve to, become `PublicPackageExport` (`from .pricing import total` → `pricing.total`).
 - The `<module>` and exports of a file matching the `[entry_points] files` glob; a definition decorated with one of `decorators` (e.g. `app.route`); and a handler passed as the last argument to a `call_patterns` call (e.g. `app.get`; resolved if a name, the symbol containing the call if an inline function) become `Configured`.
 - When a node matches several rules, the first kind assigned stays (language hints, configured rules, `package.json`, Python packages, in that order).
@@ -1380,6 +1387,9 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
 4. **Determinism test:** the same analysis runs twice, and on Linux and Windows; the outputs must be byte-for-byte equal. The end-to-end tests (`crates/blastree-cli/tests/analyze.rs`) set up real git repositories under `CARGO_TARGET_TMPDIR`: base is committed to `main`, head to `feature`; author, date and git configuration are fixed (`GIT_CONFIG_GLOBAL`, `GIT_CONFIG_NOSYSTEM`), so commit SHAs and snapshots are the same on every machine. Files are written anew rather than with `fs::copy`: on Windows a copy keeps the source file's modification time, and a same-sized change then looks unchanged to the git index.
 5. **Schema validation:** the SARIF output is validated against the official 2.1.0 schema, the JSON output against the `schema_version: 1` contract.
 6. **Real pull request regression set:** at least 10 real refactoring/bug fix pull requests from open source TypeScript and Python repositories; the false positive rate is measured. Target: a `BreakingApi` false positive rate < 5%.
+   - `scripts/regression.mjs` runs 12 ordinary pull requests and 4 intentional breaks from 8 projects (ky, zustand, commander.js, axios, httpx, requests, click, attrs). The verdicts are in [`regression.md`](regression.md); the script needs network access, so it does not run in CI.
+   - The first run gave 8 `BreakingApi` findings on the ordinary pull requests, all false positives: exports of internal modules. That led to the package API rule (§6.7).
+   - Final run: 5 findings over the 16 pull requests, all correct (0% false positives), and every intentional break is caught.
 7. **Performance benchmark (`criterion`):** synthetic repositories of 100 and 500 files; the target is in §11.2.
 
 ---

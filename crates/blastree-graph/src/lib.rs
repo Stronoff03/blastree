@@ -45,6 +45,7 @@ pub fn analyze(
     let graph = build_graph(input, options)?;
     let mut changes = diff.changes.clone();
     upgrade_changes(&mut changes, &graph, input);
+    limit_to_package_api(&mut changes, &graph);
     finalize_changes(&mut changes);
 
     let changed_tests: Vec<&str> = diff
@@ -171,6 +172,83 @@ fn old_key(change: &SemanticChange) -> Option<SymbolKey> {
     let symbol = change.old_symbol.as_deref().or(change.symbol.as_deref())?;
     let path = change.old_file_path.as_deref().unwrap_or(&change.file_path);
     Some(SymbolKey::new(path, symbol))
+}
+
+/// Note added to breaking evidence that was demoted.
+const NOT_PACKAGE_API: &str = " (not part of the package API)";
+
+/// `BreakingApi` from the diff means "exported from its module". Inside a
+/// package, an internal module's exports are not API: nobody outside the
+/// repository can import them, and head references would have made the
+/// change dangling (SPEC §6.7, §7.6). Such changes keep their other
+/// evidence; the breaking evidence becomes `Structural`.
+fn limit_to_package_api(changes: &mut [SemanticChange], graph: &CallGraph) {
+    for change in changes {
+        if change.category != ChangeCategory::BreakingApi {
+            continue;
+        }
+        let old = old_key(change);
+        let head = head_key(change);
+        if old.as_ref().is_some_and(|k| graph.dangling.contains_key(k))
+            || is_package_api(graph, head.as_ref(), old.as_ref())
+        {
+            continue;
+        }
+        let mut category = ChangeCategory::Structural;
+        for evidence in &mut change.evidence {
+            if evidence.category == ChangeCategory::BreakingApi {
+                evidence.category = ChangeCategory::Structural;
+                evidence.detail.push_str(NOT_PACKAGE_API);
+            }
+            category = category.max(evidence.category);
+        }
+        change.category = category;
+    }
+}
+
+/// Whether a symbol is part of a package's API, in head or in base.
+///
+/// - Symbols in test files never are.
+/// - Python: a module with a `_name` path component (not `__init__`) is
+///   private, unless a public package re-exports the symbol.
+/// - TS/JS: inside a `package.json` package with a known entry, only what
+///   the entry exposes. Outside one (an application, or no entry found),
+///   every export counts, as before.
+fn is_package_api(graph: &CallGraph, head: Option<&SymbolKey>, old: Option<&SymbolKey>) -> bool {
+    let keys: Vec<&SymbolKey> = head.into_iter().chain(old).collect();
+    // Tests are never API, whatever their names look like.
+    if keys.iter().any(|k| graph.is_test_path(&k.file_path)) {
+        return false;
+    }
+    let exposed = |key: &SymbolKey| {
+        let owner = key.qualified_name.split('.').next().unwrap_or_default();
+        graph.public_api.contains(key)
+            || graph
+                .public_api
+                .contains(&SymbolKey::new(key.file_path.as_str(), owner))
+            || graph.public_files.contains(&key.file_path)
+    };
+    if keys.iter().any(|k| exposed(k)) {
+        return true;
+    }
+    keys.iter().any(|key| {
+        let path = key.file_path.as_str();
+        if path.ends_with(".py") || path.ends_with(".pyi") {
+            !is_private_python_module(path)
+        } else {
+            !graph
+                .package_roots
+                .iter()
+                .any(|root| root.is_empty() || path.starts_with(&format!("{root}/")))
+        }
+    })
+}
+
+/// `pkg/_utils.py`, `_internal/x.py`; not `pkg/__init__.py`.
+fn is_private_python_module(path: &str) -> bool {
+    let stem = path.rsplit_once('.').map_or(path, |(s, _)| s);
+    stem.split('/')
+        .any(|part| part.starts_with('_') && !(part.starts_with("__") && part.ends_with("__")))
 }
 
 /// A change whose base symbol head still references breaks those references:

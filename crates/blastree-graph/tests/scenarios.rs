@@ -246,3 +246,6 @@ scenario!(ts_confidence);
 scenario!(moved_export);
 scenario!(moved_export_reexported);
 scenario!(python_package);
+
+scenario!(package_api_ts);
+scenario!(package_api_py);
