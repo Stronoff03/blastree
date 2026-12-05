@@ -257,7 +257,11 @@ impl Matcher<'_, '_> {
         }
         let desc1 = u64::from(self.old.size(t1) - 1);
         let mut best: Option<(Ratio, u32, NodeId)> = None;
+        let is_def = self.old.def_of(t1).is_some();
         for (&t2, &common) in &counts {
+            if !is_def && !self.same_scope(t1, t2) {
+                continue;
+            }
             let desc2 = u64::from(self.new.size(t2) - 1);
             let dice = Ratio::new(2 * common, desc1 + desc2);
             if !dice.at_least_percent(self.threshold(t1, t2)) {
@@ -292,6 +296,34 @@ impl Matcher<'_, '_> {
             (None, None) => true,
             (Some(x), Some(y)) => x.name == y.name,
             _ => false,
+        }
+    }
+
+    /// Whether the definitions around `a` (old) and `b` (new) may be
+    /// partners, so that a part of one definition is not matched into
+    /// another, such as a deleted function's parameter onto a parameter that
+    /// another function gained. A definition that is already matched accepts
+    /// only its partner. Two unmatched ones need the same qualified name, or
+    /// neither name may exist on the other side (a rename).
+    fn same_scope(&self, a: NodeId, b: NodeId) -> bool {
+        let (sa, sb) = (self.old.scope(a), self.new.scope(b));
+        let da = sa.map(|i| self.old.def(i));
+        let db = sb.map(|i| self.new.def(i));
+        let pa = da.and_then(|d| self.map.of_old(self.ol(d.node)));
+        let pb = db.and_then(|d| self.map.of_new(self.nl(d.node)));
+        if pa.is_some() || pb.is_some() {
+            return match (da, db) {
+                (Some(x), Some(y)) => pa == Some(self.nl(y.node)) && pb == Some(self.ol(x.node)),
+                _ => false,
+            };
+        }
+        match (da, db) {
+            (Some(x), Some(y)) => {
+                x.qualified_name == y.qualified_name
+                    || (!self.new.names.contains(x.qualified_name.as_str())
+                        && !self.old.names.contains(y.qualified_name.as_str()))
+            }
+            _ => true,
         }
     }
 

@@ -67,6 +67,6 @@ All 4 intentional breaks are caught. The sample is small: 16 pull requests from 
 
 TS/JS code outside such a package (an application, or an entry that could not be mapped) keeps the module-level rule, so nothing is hidden when the public surface is unknown. `blastree diff` and the browser extension have no call graph, so they keep the module-level rule too.
 
-## Seen along the way, not yet fixed
+## Seen along the way, since fixed
 
-- When a function is deleted while another function in the same file gains a parameter of the same type, bottom-up matching can map the deleted function's parameter onto the new one. Both changes then list the same "`x` -> `retries`" evidence line. The categories are unaffected. The fixture `tests/fixtures/graph/package_api_ts` shows it.
+- When a function was deleted while another function in the same file gained a parameter of the same type, bottom-up matching mapped the deleted function's parameter onto the new one. Both changes then listed the same "`x` -> `retries`" evidence line; the categories were unaffected. The fixture `tests/fixtures/graph/package_api_ts` showed it. Bottom-up matching now keeps a node inside its enclosing definition's partner (SPEC §6.4 phase C), and the diff scenario `definition_scopes` covers both definition orders. The regression set gives the same results after the fix.

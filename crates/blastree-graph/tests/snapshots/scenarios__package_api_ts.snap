@@ -15,10 +15,9 @@ breaking_api updated `fetchJson` in src/client.ts #760ff3a5f4e35423
     - signature_changed (breaking_api): required parameter `init` added
     - literal_changed (behavioral): added `3`
 structural updated `request` in src/client.ts #ff550c688573784d
+    - signature_changed (structural): added `retries: number`
     - signature_changed (structural): required parameter `retries` added (not part of the package API)
-    - signature_changed (structural): `x` -> `retries`
 structural deleted `legacyHelper` in src/client.ts #d35de5b733fdf76e
-    - signature_changed (structural): `x` -> `retries`
     - export_removed (structural): exported `legacyHelper` deleted (not part of the package API)
 breaking_api deleted `isHttpError` in src/errors.ts #6561b9f12f9dfbe3
     - export_removed (breaking_api): exported `isHttpError` deleted

@@ -1,6 +1,6 @@
 //! Per-file lookup tables and the PR-wide node mapping.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use blastree_ast::{AstArena, Hash32, NodeId, ParsedFile, SymbolDef};
 
@@ -27,6 +27,8 @@ pub(crate) struct FileView<'a> {
     pub def_at: HashMap<NodeId, usize>,
     /// Innermost definition containing each node.
     pub owner: Vec<Option<usize>>,
+    /// Qualified names of the definitions.
+    pub names: HashSet<&'a str>,
 }
 
 impl<'a> FileView<'a> {
@@ -50,6 +52,7 @@ impl<'a> FileView<'a> {
             arena,
             def_at,
             owner,
+            names: defs.iter().map(|d| d.qualified_name.as_str()).collect(),
         }
     }
 
@@ -92,6 +95,11 @@ impl<'a> FileView<'a> {
 
     pub fn contains(&self, ancestor: NodeId, id: NodeId) -> bool {
         self.arena.contains(ancestor, id)
+    }
+
+    /// Innermost definition around `id`, not counting `id` itself.
+    pub fn scope(&self, id: NodeId) -> Option<usize> {
+        self.parent(id).and_then(|p| self.owner[p as usize])
     }
 
     /// Owner of `id`'s parent: the definition a definition node is nested in.

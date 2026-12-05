@@ -172,6 +172,7 @@ scenario!(cosmetic_only);
 scenario!(deletions);
 scenario!(python_module_level);
 scenario!(class_members);
+scenario!(definition_scopes);
 
 #[test]
 fn identical_inputs_produce_no_changes() {

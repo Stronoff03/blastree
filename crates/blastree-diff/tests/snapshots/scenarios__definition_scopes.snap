@@ -1,0 +1,22 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+breaking_api updated `request` in client.py [L1-2 -> L1-2] exported #61b6df4a7add6c5a
+    Changed function `request`
+    - signature_changed (structural) - -> 1: added `retries: int`
+    - signature_changed (breaking_api) 1 -> 1: required parameter `retries` added
+breaking_api deleted `legacy_helper` in client.py [L5-6 -> -] exported #4ff25016db73330f
+    Removed function `legacy_helper`
+    - export_removed (breaking_api) 5 -> -: exported `legacy_helper` deleted
+breaking_api deleted `legacyHelper` in client.ts [L1-3 -> -] exported #0d509cef955c0b3d
+    Removed function `legacyHelper`
+    - export_removed (breaking_api) 1 -> -: exported `legacyHelper` deleted
+breaking_api updated `request` in client.ts [L5-7 -> L1-3] exported #e83eed5a27892604
+    Changed function `request`
+    - signature_changed (structural) - -> 1: added `retries: number`
+    - signature_changed (breaking_api) 5 -> 1: required parameter `retries` added
+--- lines ---
+client.py: semantic 2, structural 1, cosmetic 3
+client.ts: semantic 3, structural 1, cosmetic 2
+total: 12 changed, noise 58%
