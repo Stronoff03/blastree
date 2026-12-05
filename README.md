@@ -208,6 +208,10 @@ For private repositories you can enter a fine-grained token on the options page.
 
 Tests: `cd extension && npm test`.
 
+## Note
+
+This project was built with AI assistance.
+
 ## License
 
 Licensed under either of
