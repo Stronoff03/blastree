@@ -11,7 +11,7 @@ Blastree compares two versions of a codebase on the syntax tree, not line by lin
 
 The engine is written in Rust on top of [tree-sitter](https://tree-sitter.github.io/). The same input always gives the same output, byte for byte.
 
-> **Status:** early development (0.1.0). The engine, the CLI and the GitHub Action work end to end, but no release has been published yet, and the output format may still change.
+> **Status:** early development (0.1.0). The engine, the CLI and the GitHub Action work end to end, but the output format may still change before 1.0.
 
 ## Example
 
@@ -73,7 +73,9 @@ Files in other languages are still listed with their line counts, but they are n
 
 ## Installation
 
-Blastree is not on crates.io yet. Build it from source (see [Development](#development) for the requirements):
+Each [release](https://github.com/Stronoff03/blastree/releases) has prebuilt binaries for Linux (x86_64 and ARM64, static), macOS (Intel and Apple silicon) and Windows (x86_64), each with a `.sha256` checksum file.
+
+Blastree is not on crates.io yet. To build it from source (see [Development](#development) for the requirements):
 
 ```sh
 cargo install --locked --git https://github.com/Stronoff03/blastree blastree-cli
@@ -128,7 +130,7 @@ jobs:
           fail-on-breaking: "true"
 ```
 
-The Action downloads a prebuilt binary from this repository's releases. It works only once a release is published.
+The Action downloads the prebuilt binary of the release it is used at (`@v0.1.0` above) and checks its SHA-256 checksum before running it. It runs on Linux, macOS and Windows runners.
 
 The Action:
 
