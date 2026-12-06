@@ -67,6 +67,9 @@ pub enum ReferenceKind {
     ValueRef,
     /// `class A extends B`, `implements I`, `class A(B)`.
     Extends,
+    /// TS: a type name used in a type position, e.g. `x: Order`,
+    /// `Promise<Order>`, `as Order`, or `ns.Order` (qualifier `ns`).
+    TypeRef { qualifier: Option<String> },
 }
 
 /// One reference from a symbol to a name.

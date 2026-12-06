@@ -929,7 +929,132 @@ fn collect_references(
                 push(label.to_string(), ReferenceKind::ValueRef);
             }
         }
+        "type_identifier" if is_type_reference(arena, id) => {
+            if let Some(label) = arena.label(id)
+                && !is_type_parameter(arena, id, label)
+            {
+                push(
+                    label.to_string(),
+                    ReferenceKind::TypeRef { qualifier: None },
+                );
+            }
+        }
+        "nested_type_identifier" if is_type_reference(arena, id) => {
+            let module = arena.child_by_field(id, "module");
+            let name = arena
+                .child_by_field(id, "name")
+                .and_then(|n| arena.label(n));
+            if let (Some(module), Some(name)) = (module, name) {
+                push(
+                    name.to_string(),
+                    ReferenceKind::TypeRef {
+                        qualifier: Some(dotted_name(arena, module)),
+                    },
+                );
+            }
+        }
         _ => {}
+    }
+}
+
+/// A type name in a type position (SPEC §7.3): not a name being declared
+/// (`interface Order`, `<T>`, `infer U`, `[K in keyof T]`), not the name part
+/// of `ns.Order` (reported as a whole), and not the head type of an
+/// `implements` or interface `extends` clause, which is an `Extends`
+/// reference.
+fn is_type_reference(arena: &AstArena, id: NodeId) -> bool {
+    let Some(parent) = arena.parent(id) else {
+        return false;
+    };
+    let is_name = arena.node(id).field == Some("name");
+    let declared = match arena.kind(parent) {
+        "class_declaration"
+        | "abstract_class_declaration"
+        | "class"
+        | "interface_declaration"
+        | "type_alias_declaration"
+        | "type_parameter"
+        | "mapped_type_clause" => is_name,
+        "infer_type" | "nested_type_identifier" => true,
+        _ => false,
+    };
+    if declared {
+        return false;
+    }
+    let head = if arena.kind(parent) == "generic_type" && is_name {
+        parent
+    } else {
+        id
+    };
+    !matches!(
+        arena.parent(head).map(|p| arena.kind(p)),
+        Some("implements_clause" | "extends_type_clause")
+    )
+}
+
+/// Whether `name` at `id` is a type parameter in scope: declared by an
+/// enclosing generic (`function f<T>`, `class C<T>`, `type A<T>`...), by
+/// a mapped type (`[K in keyof T]`) or by `infer` in the `extends` part of
+/// an enclosing conditional type.
+fn is_type_parameter(arena: &AstArena, id: NodeId, name: &str) -> bool {
+    let label_is = |n: Option<NodeId>| n.and_then(|n| arena.label(n)) == Some(name);
+    let mut current = arena.parent(id);
+    while let Some(node) = current {
+        if let Some(params) = arena.child_by_field(node, "type_parameters")
+            && arena.named_children(params).any(|p| {
+                arena.kind(p) == "type_parameter" && label_is(arena.child_by_field(p, "name"))
+            })
+        {
+            return true;
+        }
+        let declares = match arena.kind(node) {
+            "index_signature" => arena.named_children(node).any(|c| {
+                arena.kind(c) == "mapped_type_clause" && label_is(arena.child_by_field(c, "name"))
+            }),
+            "conditional_type" => arena
+                .child_by_field(node, "right")
+                .is_some_and(|right| infers(arena, right, name)),
+            _ => false,
+        };
+        if declares {
+            return true;
+        }
+        current = arena.parent(node);
+    }
+    false
+}
+
+/// Whether the type at `root` contains `infer <name>`.
+fn infers(arena: &AstArena, root: NodeId, name: &str) -> bool {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if arena.kind(node) == "infer_type"
+            && arena
+                .named_children(node)
+                .any(|c| arena.kind(c) == "type_identifier" && arena.label(c) == Some(name))
+        {
+            return true;
+        }
+        stack.extend(arena.named_children(node));
+    }
+    false
+}
+
+/// `a.b.c` from an `identifier` or a `nested_identifier`.
+fn dotted_name(arena: &AstArena, id: NodeId) -> String {
+    match arena.kind(id) {
+        "nested_identifier" | "member_expression" => {
+            let object = arena
+                .child_by_field(id, "object")
+                .map(|o| dotted_name(arena, o))
+                .unwrap_or_default();
+            let property = arena
+                .child_by_field(id, "property")
+                .and_then(|p| arena.label(p))
+                .unwrap_or_default();
+            format!("{object}.{property}")
+        }
+        _ => arena.label(id).unwrap_or_default().to_string(),
     }
 }
 

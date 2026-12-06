@@ -1,0 +1,48 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+src/cart.ts::Cart -> src/types.ts::Order [exact]
+src/cart.ts::Cart -> src/types.ts::Customer [exact]
+src/cart.ts::emptyCart -> src/cart.ts::Cart [exact]
+src/cart.ts::emptyCart -> src/types.ts::Customer [exact]
+src/checkout.ts::checkout -> src/pricing.ts::priceOf [exact]
+src/legacy.ts::findOrder -> src/types.ts::OrderId (ghost) [exact]
+src/pricing.test.ts::<module> -> src/pricing.ts::priceOf [exact]
+src/pricing.test.ts::<module> -> src/types.ts::Order [exact]
+src/pricing.ts::priceOf -> src/types.ts::Order [exact]
+src/pricing.ts::discounted -> src/types.ts::Order [exact]
+src/repo.ts::OrderRepo -> src/repo.ts::Repo [exact]
+src/repo.ts::OrderRepo -> src/types.ts::Order [exact]
+--- entry points ---
+--- changes ---
+breaking_api updated `Order` in src/types.ts #f0e61c1f4cbf376a
+    - statement_deleted (breaking_api): removed `coupon?: string`
+breaking_api deleted `OrderId` in src/types.ts #1f36848d23860789
+    - export_removed (breaking_api): exported `OrderId` deleted
+    - dangling_reference (breaking_api): `OrderId` is still referenced from src/legacy.ts:1, src/legacy.ts:3
+--- blast radius ---
+src/types.ts::Order #f0e61c1f4cbf376a
+  definite:
+    hop 1 src/cart.ts::Cart L3 [exact] via Cart <- Order
+    hop 1 src/pricing.test.ts::<module> L1 [exact] test via <module> <- Order
+    hop 1 src/pricing.ts::discounted L7 [exact] via discounted <- Order
+    hop 1 src/pricing.ts::priceOf L3 [exact] via priceOf <- Order
+    hop 1 src/repo.ts::OrderRepo L7 [exact] via OrderRepo <- Order
+    hop 2 src/cart.ts::emptyCart L8 [exact] via emptyCart <- Cart <- Order
+    hop 2 src/checkout.ts::checkout L3 [exact] via checkout <- priceOf <- Order
+  possible:
+  dangling:
+src/types.ts::OrderId #1f36848d23860789
+  definite:
+    hop 1 src/legacy.ts::findOrder L3 [exact] via findOrder <- OrderId
+  possible:
+  dangling:
+    src/legacy.ts:1:1
+    src/legacy.ts:3:31
+--- risk ---
+breaking_change x2: +50
+direct_caller x5: +20
+indirect_caller x2: +4
+score 74 (high); unresolved dynamic calls 0, unresolved imports 0

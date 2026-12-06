@@ -317,6 +317,100 @@ fn tsx_references() {
     assert!(!has_ref(&file, render, "div", |_| true));
 }
 
+fn is_type_ref(k: &ReferenceKind) -> bool {
+    matches!(k, ReferenceKind::TypeRef { qualifier: None })
+}
+
+const TS_TYPE_REFS: &str = r#"
+import * as T from "./types";
+export function total(order: Order, extra?: Fee): Money { return 0 as Money; }
+export const view = (cart: Cart<Item>) => cart as unknown as Snapshot;
+export interface Line extends Base<Price> { item: Item; meta: T.Meta; deep: T.ns.Deep }
+export type Pair = [Left, Right] | Record<string, Value>;
+export class Shop implements Store<Product> {
+  cache = new Map<string, Entry>();
+  get(): Product | undefined { return undefined; }
+}
+const config: Config = load();
+export function first<Item>(items: Item[]): Item { return items[0]; }
+export type Keys<V> = { [Key in keyof V]: V[Key] };
+export type Unwrap<P> = P extends Promise<infer Inner> ? Inner : Fallback;
+export class Box<Content> { value!: Content; set(v: Content): Content { return v; } }
+"#;
+
+#[test]
+fn typescript_type_references() {
+    let file = parse(LanguageId::TypeScript, TS_TYPE_REFS);
+    for target in ["Order", "Fee", "Money"] {
+        assert_ref(&file, "total", target, is_type_ref);
+    }
+    for target in ["Cart", "Item", "Snapshot"] {
+        assert_ref(&file, "view", target, is_type_ref);
+    }
+    for target in ["Price", "Item"] {
+        assert_ref(&file, "Line", target, is_type_ref);
+    }
+    assert_ref(
+        &file,
+        "Line",
+        "Meta",
+        |k| matches!(k, ReferenceKind::TypeRef { qualifier: Some(q) } if q == "T"),
+    );
+    assert_ref(
+        &file,
+        "Line",
+        "Deep",
+        |k| matches!(k, ReferenceKind::TypeRef { qualifier: Some(q) } if q == "T.ns"),
+    );
+    for target in ["Left", "Right", "Record", "Value"] {
+        assert_ref(&file, "Pair", target, is_type_ref);
+    }
+    for target in ["Product", "Entry"] {
+        assert_ref(&file, "Shop", target, is_type_ref);
+    }
+    // `new Map<...>()` constructs a value: `Map` is a `New` reference.
+    assert_ref(&file, "Shop", "Map", |k| {
+        matches!(k, ReferenceKind::New { qualifier: None })
+    });
+    assert_ref(&file, "Shop.get", "Product", is_type_ref);
+    assert_ref(&file, "<module>", "Config", is_type_ref);
+    assert_ref(&file, "Unwrap", "Promise", is_type_ref);
+    assert_ref(&file, "Unwrap", "Fallback", is_type_ref);
+
+    // The head of an `extends`/`implements` clause is an `Extends`
+    // reference, not a type reference as well.
+    assert_ref(&file, "Line", "Base", |k| {
+        matches!(k, ReferenceKind::Extends)
+    });
+    assert_ref(&file, "Shop", "Store", |k| {
+        matches!(k, ReferenceKind::Extends)
+    });
+    assert!(!has_ref(&file, "Line", "Base", is_type_ref));
+    assert!(!has_ref(&file, "Shop", "Store", is_type_ref));
+    // Declared names, type parameters, mapped and inferred names are not
+    // references; neither is the name part of `T.Meta`.
+    for (from, target) in [
+        ("Line", "Line"),
+        ("Pair", "Pair"),
+        ("first", "Item"),
+        ("Keys", "Key"),
+        ("Keys", "V"),
+        ("Unwrap", "Inner"),
+        ("Unwrap", "P"),
+        ("Box", "Content"),
+        ("Box.set", "Content"),
+    ] {
+        assert!(
+            !has_ref(&file, from, target, is_type_ref),
+            "{from} -> {target} should not be a type reference"
+        );
+    }
+    assert!(!has_ref(&file, "Line", "Meta", is_type_ref));
+    // Built-in types are keywords (`predefined_type`), not names.
+    assert!(!has_ref(&file, "total", "number", |_| true));
+    assert!(!has_ref(&file, "Pair", "string", |_| true));
+}
+
 #[test]
 fn javascript_commonjs_and_arrow_shapes() {
     let source = r#"
