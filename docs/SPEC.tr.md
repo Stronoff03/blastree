@@ -268,6 +268,7 @@ pub enum ReferenceKind {
     Decorator { qualifier: Option<String> },  // `@cache`; `@app.get("/x")` için Some("app")
     ValueRef,                             // Değer olarak geçilen ad: `app.get("/x", handler)`
     Extends,                              // `class A extends B` / `class A(B)`
+    TypeRef { qualifier: Option<String> }, // TS: tip konumundaki bir tip adı: `x: Order`; `ns.Order` için Some("ns")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -923,9 +924,9 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 - `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz. `package.json`, `tsconfig.json`, `jsconfig.json` ve `go.mod` dosyaları da metin olarak `project_files` içinde gelir.
 - Dosyalar `blastree-graph`'a parse edilmiş (`ParsedFile`) olarak gelir; değişmemiş dosyalar bir kez parse edilir, değişen dosyalar için diff aşamasında üretilen head ayrıştırması yeniden kullanılır. Referans çözümleme dosya başına `rayon` ile paralel yapılır (`parallel` özelliği); sonuçlar dosya yolu sırasıyla birleştirilir.
 
-**Graf:** Kendi sıkıştırılmış komşuluk listesi (düğüm indeksleri, `BTreeMap` ile tekilleştirilmiş kenarlar, her düğümün çağırıcıları anahtar sırasıyla). `petgraph` gerekmez: graf yalnızca gelen kenarlarda BFS için kullanılır ve deterministik sıra elle korunur. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer olarak kullanır)" demektir.
+**Graf:** Kendi sıkıştırılmış komşuluk listesi (düğüm indeksleri, `BTreeMap` ile tekilleştirilmiş kenarlar, her düğümün çağırıcıları anahtar sırasıyla). `petgraph` gerekmez: graf yalnızca gelen kenarlarda BFS için kullanılır ve deterministik sıra elle korunur. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer veya tip olarak kullanır)" demektir.
 
-- Kenarlar yalnızca **kullanım** referanslarından (`Call`, `New`, `JsxElement`, `Decorator`, `ValueRef`, `Extends`) çıkar. `Import`/`ReExport` referansları kenar değildir (aksi halde her dosyanın `<module>`'ü içe aktardığı her sembolün çağırıcısı olurdu); yalnızca bağlama (binding) tablosunu, sarkan referans tespitini ve test kapsamını besler.
+- Kenarlar yalnızca **kullanım** referanslarından (`Call`, `New`, `JsxElement`, `Decorator`, `ValueRef`, `Extends`, `TypeRef`) çıkar. `Import`/`ReExport` referansları kenar değildir (aksi halde her dosyanın `<module>`'ü içe aktardığı her sembolün çağırıcısı olurdu); yalnızca bağlama (binding) tablosunu, sarkan referans tespitini ve test kapsamını besler.
 - Kendine giden kenarlar (özyineleme) eklenmez.
 
 - Düğümler nitelikli adlarla tekilleşir: aynı dosyadaki `A.render` ve `B.render` ayrı düğümlerdir.
@@ -980,12 +981,18 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 **Nitelikli adların çözümü:** `a.b.c.f()` soldan sağa çözülür. İlk segment: `this`/`self`/`cls` → çevreleyen sınıf; `super` → çevreleyen sınıfın ilk çözülen üst sınıfı (dolaylı); diğerleri → aynı dosyadaki tanım veya import bağlaması. Sonraki her segment bir modülün export'u/alt modülü veya bir sınıfın üyesidir (üst sınıflardan gelen üye dolaylı sayılır). Zincirin herhangi bir yerinde dolaylı adım varsa güven `SameModule`, yoksa `Exact` olur.
 
 **Heuristic'e düşme koşulları:**
-- Yalnızca çağrı biçimindeki referanslar (`Call`, `New`, `JsxElement`, `Decorator`) heuristic eşleşmeye girer. `ValueRef` ve `Extends` çözülemezse kenar üretmez; aksi halde argüman olarak geçen her yerel değişken aynı adlı fonksiyonlara bağlanırdı.
+- Yalnızca çağrı biçimindeki referanslar (`Call`, `New`, `JsxElement`, `Decorator`) heuristic eşleşmeye girer. `ValueRef`, `Extends` ve `TypeRef` çözülemezse kenar üretmez; aksi halde argüman olarak geçen her yerel değişken aynı adlı fonksiyonlara bağlanırdı.
 - Nesnenin tipi bilinmeyen nitelikli çağrılar (`obj.foo()`, `this.repo.save()`, `make().run()`) repo genelinde `foo` adlı **metotlara**; niteliksiz çözülemeyen çağrılar başka dosyalardaki aynı adlı **üst düzey** fonksiyon/sınıflara bağlanır.
 - Ad veya niteleyicinin ilk segmenti repo dışı bir modülden import edilmişse (`import axios from "axios"; axios.get()`) heuristic denenmez.
 - Repodaki bir modül çözüldüğü halde adı sağlamıyorsa (ve base'de de yoksa) heuristic denenmez.
 
 > TS/JS ve Python'da bir dosyadaki fonksiyon, başka bir dosyadan import edilmeden çağrılamaz. Bu yüzden `SameModule`, taslaktaki "aynı klasörde ad eşleşmesi" anlamında değil, "dolaylı yolla çözümlenmiş" anlamında kullanılır. Go ve Java gibi paket kapsamlı dillerde aynı paketin başka bir dosyasında bulunan ad da `SameModule`'dür; aynı dosyadaki veya açık bir import'un arkasındaki ad (`pricing.Total()`) `Exact`'tir.
+
+**TypeScript tip referansları:**
+- Tip konumundaki bir tip adı bir `TypeRef` referansıdır: parametre, dönüş, değişken ve alan açıklamaları, tip argümanları (`Promise<Order>`), birleşim ve demet üyeleri, `as`/`satisfies` hedefleri, arayüz üyeleri ve tip takma adı gövdeleri. `ns.Order` (`nested_type_identifier`) `ns` niteleyicili tek bir referanstır ve `ns.f()` gibi çözülür.
+- Referans olmayanlar: tanımlanan ad (`interface Order`, `type Order =`, `class Order`), kapsamdaki bir tip parametresi (çevreleyen fonksiyonun, sınıfın, arayüzün, tip takma adının veya imzanın `<T>`'si), eşlenmiş tipin anahtarı (`[K in keyof T]`) ve çevreleyen koşullu tipte `infer` ile bağlanan ad. `implements` veya arayüz `extends` ifadesinin baş tipi `Extends` referansı olarak kalır; tip argümanları tip referansıdır. `new Map<K, V>()`, `Map`'e bir `New` referansıdır. Yerleşik tipler (`string`, `number`) ad değil anahtar kelimedir.
+- Bir `TypeRef` bir `ValueRef` gibi çözülür: aynı dosya, import'lar (`import type` dahil), barrel'lar ve namespace import'ları üzerinden; çözülemezse kenar üretmez (heuristic yok). Çözümleyici tip ve değer ad alanlarını ayırmaz: aynı kapsamda aynı adlı bir tip ve bir değer tek düğümü paylaşır.
+- Böylece bir tipin kullanıcıları etki alanına girer: export edilmiş bir arayüz veya tipteki `BreakingApi` kategorili bir değişiklik (silinen veya değişen üye, §6.6) bir tohumdur ve imzası, alanları veya gövdesi tipi anan her sembol etkilenir (1. adım), arkalarında da çağırıcıları. Head'de hâlâ anılırken silinen veya yeniden adlandırılan bir tip, yalnızca import'ta değil her kullanımda sarkan referans verir. `Structural` kalan tip değişiklikleri (eklenen bir üye veya §6.7'deki paket API kuralının düşürdüğü bir `BreakingApi` değişikliği) önceden olduğu gibi tohum değildir.
 
 **Go'ya özgü kurallar:**
 - **Alıcılar (receiver):** `func (c *Client) Do()` içinde `c.helper()`, paketin herhangi bir dosyasında tanımlanmış olabilen `Client.helper` metoduna çözülür (başka dosyadan ise `SameModule`). Go'da `this` yoktur; alıcı sıradan bir addır, bu yüzden `this`/`self`/`super` özel anlam taşımaz.
@@ -1402,6 +1409,7 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - İlk çalıştırma sıradan PR'larda 8 `BreakingApi` bulgusu verdi, hepsi yanlış pozitifti: iç modüllerin export'ları. Bundan paket API'si kuralı doğdu (§6.7).
    - Son çalıştırma: 16 PR'da 5 bulgu, hepsi doğru (%0 yanlış pozitif); kasıtlı kırıcı değişikliklerin hepsi yakalanıyor.
    - Go (Faz 7b): 7 projeden (chi, cobra, gin, zap, echo, testify, logrus) 15 sıradan PR ve 4 kasıtlı kırıcı PR. Sıradan PR'lar hiç `BreakingApi` bulgusu vermez; `internal/` altında silinen export edilmiş bir fonksiyonu paket API kuralı düşürür. 4 kırıcı PR 11 bulgu verir, hepsi doğru. Setin tamamı artık 15 projeden 35 PR'dır ve yanlış pozitif oranı %0'dır.
+   - TS tip referansı kenarları (Faz 8): yeniden çalıştırma aynı bulguları verir. Tek bir risk puanı değişir: zustand `943af08` 41'den 49'a çıkar, çünkü `devtools` ve modülü artık değişen `StoreApiWithDevtools` tipini kullanır.
 7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) repoları bellekte üretir: ¾ TypeScript, ¼ Python; her dosya önceki üç modülden import eder, sekiz fonksiyon ve bir sınıf içerir. Dosyaların %5'i değişir (bir operatör ve eklenen bir deyim). git hariç `blastree analyze` akışının tamamı çalışır: değişmeyen dosyaların parse'ı, ardından parse, diff, çağrı grafiği, etki alanı ve risk.
    - İlk ölçüm (Intel i7-11800H, Windows): 500 dosya 16 iş parçacığıyla 130 ms, 4 iş parçacığıyla 0,31 sn (`RAYON_NUM_THREADS=4`, runner'ın 4 vCPU'suna yakın); 100 dosya 31 ms / 56 ms.
@@ -1459,6 +1467,11 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - **Yapılacaklar:** Dördüncü dil olarak Go, iki adımda. 7a: gramer, adaptör (kanonikleştirme, tanımlar, referanslar, imzalar, giriş noktası ipuçları), dosya politikası ve diff kuralları (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: çağrı grafiği (`go.mod` ile modül çözümleme, dizin olarak paket, `SameModule` kenarları, `internal/` dizinleri için paket API kuralı), ardından bir gofmt korpusu ve regresyon setine Go PR'ları.
 - **Kabul kriteri:** Yalnızca gofmt değişiklikleri `Cosmetic`'tir; §6.7 ve §6.8'deki Go API kuralları testlerle kapsanır; tarayıcı eklentisinin WASM'ı derlenmeye devam eder; 7b'de başka paketlerdeki çağırıcılar import'lar üzerinden bulunur.
 - **Durum:** 7a tamam. `tree-sitter-go` harici tarayıcısı (scanner) olmayan saf C'dir ve WASM modülü onunla derlenir. Testler: `blastree-ast/tests/equivalence.rs` ve `extraction.rs` içindeki Go durumları, `go_api` diff senaryosu ve `signature.rs` içindeki Go imza kuralları. 7b'nin çağrı grafiği tamam: `go_module` graph senaryosu paketler arası import'ları, bir paketin dosyaları arasındaki çağrıları, alıcıları, harici bir test paketini, derleme varyantlarını, bir nokta import'unu, başka bir paketten hâlâ çağrılan silinmiş bir export edilmiş fonksiyonu, `internal/` kuralını ve modül kökünün açık API'sini kapsar; `go.mod` ayrıştırıcısı `resolve.rs` içinde bir birim testidir. gofmt korpusu (§12.3) ve regresyon setinin Go PR'ları (§12.6) da tamam; böylece Faz 7 bitti.
+
+### Faz 8 — TypeScript Tip Referansı Kenarları
+- **Yapılacaklar:** TS tip konumlarındaki tip adları `TypeRef` referansları (§5.2) ve graf kenarları (§7.1, §7.3) olur; böylece değişen export edilmiş bir arayüz veya tipin kullanıcıları etki alanına girer.
+- **Kabul kriteri:** Doğrudan, nitelikli (`ns.Order`) ve jenerik argüman kullanımları `Exact` kenar üretir; gerçek bir tipi gölgeleyen tip parametreleri, eşlenmiş ve çıkarılan adlar kenar üretmez; head'de hâlâ kullanılan silinmiş bir tip her kullanımda sarkan referans verir; regresyon seti %0 yanlış pozitifi korur.
+- **Durum:** Tamam. Testler: `extraction.rs` içindeki `typescript_type_references` ve `ts_type_refs` graph senaryosu (üye kaybeden bir arayüz, 1. ve 2. adımda kullanıcılar, bir test dosyası, `implements Repo<Order>`, namespace ile nitelikli bir kullanım, hâlâ kullanılan silinmiş bir tip takma adı ve gölgeleyen tip parametreleri). Regresyon seti aynı bulguları verir; yalnızca bir risk puanı değişir (§12.6).
 
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
@@ -1525,7 +1538,7 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 
 ## Ek B: Sonraki Sürümlere Bırakılan Konular
 
-- TS tip referansı kenarları (export edilen arayüz/tip değişikliklerinin kullanıcılarını etki alanına katmak).
+- Python açıklamaları ve Go tipleri için tip referansı kenarları (TypeScript'te Faz 8'den beri var).
 - Monorepo workspace çözümlemesi (`package.json` workspaces, `pnpm-workspace.yaml`).
 - Yerine koyma içermeyen template literal'lerin string ile eşdeğer sayılması.
 - Python örtük string birleştirmesi (`"a" "b"` = `"ab"`).

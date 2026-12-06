@@ -529,6 +529,17 @@ fn file_outcome(ctx: &Context<'_, '_>, file: &FileIndex<'_>) -> FileOutcome {
             ReferenceKind::ValueRef | ReferenceKind::Extends => {
                 use_outcome(ctx, file, base_scope, r, None, false, &mut out);
             }
+            ReferenceKind::TypeRef { qualifier } => {
+                use_outcome(
+                    ctx,
+                    file,
+                    base_scope,
+                    r,
+                    qualifier.as_deref(),
+                    false,
+                    &mut out,
+                );
+            }
         }
     }
     out

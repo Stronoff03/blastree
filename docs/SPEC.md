@@ -278,6 +278,7 @@ pub enum ReferenceKind {
     Decorator { qualifier: Option<String> },  // `@cache`; Some("app") for `@app.get("/x")`
     ValueRef,                             // A name passed as a value: `app.get("/x", handler)`
     Extends,                              // `class A extends B` / `class A(B)`
+    TypeRef { qualifier: Option<String> }, // TS: a type name in a type position: `x: Order`; Some("ns") for `ns.Order`
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -954,9 +955,9 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 - `blastree-git` provides, in memory, the contents of every supported and non-excluded file in the head tree (`Vec<(path, contents)>`); `blastree-graph` never touches the file system. `package.json`, `tsconfig.json`, `jsconfig.json` and `go.mod` arrive as text in `project_files`.
 - Files reach `blastree-graph` parsed (`ParsedFile`). Unchanged files are parsed once; for changed files, the head parse from the diff stage is reused. Reference resolution runs in parallel per file with `rayon` (the `parallel` feature); results are merged in file path order.
 
-**Graph:** a compact adjacency list of its own (node indices, edges deduplicated with a `BTreeMap`, each node's callers in key order). `petgraph` is not needed: the graph is used only for BFS over incoming edges, and the deterministic order is maintained by hand. An edge `A → B` means "A depends on B (calls, instantiates, renders, inherits from or uses it as a value)".
+**Graph:** a compact adjacency list of its own (node indices, edges deduplicated with a `BTreeMap`, each node's callers in key order). `petgraph` is not needed: the graph is used only for BFS over incoming edges, and the deterministic order is maintained by hand. An edge `A → B` means "A depends on B (calls, instantiates, renders, inherits from, or uses it as a value or a type)".
 
-- Edges come only from **usage** references (`Call`, `New`, `JsxElement`, `Decorator`, `ValueRef`, `Extends`). `Import`/`ReExport` references are not edges (otherwise every file's `<module>` would be a caller of every symbol it imports); they feed only the binding table, dangling reference detection and test coverage.
+- Edges come only from **usage** references (`Call`, `New`, `JsxElement`, `Decorator`, `ValueRef`, `Extends`, `TypeRef`). `Import`/`ReExport` references are not edges (otherwise every file's `<module>` would be a caller of every symbol it imports); they feed only the binding table, dangling reference detection and test coverage.
 - Self-edges (recursion) are not added.
 
 - Nodes are deduplicated by qualified name: `A.render` and `B.render` in the same file are separate nodes.
@@ -1011,12 +1012,18 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 **Resolving qualified names:** `a.b.c.f()` is resolved left to right. The first segment: `this`/`self`/`cls` → the enclosing class; `super` → the first resolved base class of the enclosing class (indirect); anything else → a definition in the same file or an import binding. Every later segment is an export/submodule of a module or a member of a class (a member inherited from a base class counts as indirect). If the chain has an indirect step anywhere the confidence is `SameModule`, otherwise `Exact`.
 
 **When the heuristic applies:**
-- Only call-shaped references (`Call`, `New`, `JsxElement`, `Decorator`) take part in heuristic matching. Unresolved `ValueRef` and `Extends` references produce no edge; otherwise every local variable passed as an argument would be linked to functions of the same name.
+- Only call-shaped references (`Call`, `New`, `JsxElement`, `Decorator`) take part in heuristic matching. Unresolved `ValueRef`, `Extends` and `TypeRef` references produce no edge; otherwise every local variable passed as an argument would be linked to functions of the same name.
 - Qualified calls on an object of unknown type (`obj.foo()`, `this.repo.save()`, `make().run()`) are linked to **methods** named `foo` across the repository; unresolved unqualified calls to **top-level** functions/classes of the same name in other files.
 - No heuristic is attempted when the name, or the first segment of the qualifier, is imported from a module outside the repository (`import axios from "axios"; axios.get()`).
 - No heuristic is attempted when a module in the repository was resolved but does not provide the name (and did not in base either).
 
 > In TS/JS and Python a function in one file cannot be called from another without being imported. `SameModule` therefore does not mean "a name match in the same folder", as in the draft, but "resolved through an indirect path". In package-scoped languages such as Go and Java, a name found in another file of the same package is also `SameModule`; a name in the same file, or behind an explicit import (`pricing.Total()`), is `Exact`.
+
+**TypeScript type references:**
+- A type name in a type position is a `TypeRef` reference: parameter, return, variable and field annotations, type arguments (`Promise<Order>`), union and tuple members, `as`/`satisfies` targets, interface members and type alias bodies. `ns.Order` (`nested_type_identifier`) is one reference with the qualifier `ns`, resolved like `ns.f()`.
+- Not references: a declared name (`interface Order`, `type Order =`, `class Order`), a type parameter in scope (`<T>` of an enclosing function, class, interface, type alias or signature), the key of a mapped type (`[K in keyof T]`) and a name bound by `infer` in the enclosing conditional type. The head type of an `implements` or interface `extends` clause stays an `Extends` reference; its type arguments are type references. `new Map<K, V>()` is a `New` reference to `Map`. Built-in types (`string`, `number`) are keywords, not names.
+- A `TypeRef` is resolved like a `ValueRef`: through the same file, imports (`import type` included), barrels and namespace imports; unresolved, it produces no edge (no heuristic). The resolver does not tell the type and value namespaces apart: a type and a value of the same name in one scope share a node.
+- So the users of a type enter its blast radius: a change of category `BreakingApi` to an exported interface or type (a deleted or updated member, §6.6) is a seed, and every symbol whose signature, fields or body names the type is affected (hop 1), with their callers behind them. A type deleted or renamed while head still names it gives a dangling reference at every use, not only at the import. Type changes that stay `Structural` (an added member, or a `BreakingApi` change demoted by the package API rule of §6.7) are not seeds, as before.
 
 **Go specifics:**
 - **Receivers:** in `func (c *Client) Do()`, `c.helper()` resolves to the method `Client.helper`, which may be declared in any file of the package (`SameModule` from another file). Go has no `this`; the receiver is an ordinary name, so `this`/`self`/`super` get no special meaning.
@@ -1433,6 +1440,7 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
    - The first run gave 8 `BreakingApi` findings on the ordinary pull requests, all false positives: exports of internal modules. That led to the package API rule (§6.7).
    - Final run: 5 findings over the 16 pull requests, all correct (0% false positives), and every intentional break is caught.
    - Go (Phase 7b): 15 ordinary pull requests and 4 intentional breaks from 7 projects (chi, cobra, gin, zap, echo, testify, logrus). The ordinary ones give no `BreakingApi` finding; an exported function deleted under `internal/` is demoted by the package API rule. The 4 breaks give 11 findings, all correct. The whole set is now 35 pull requests from 15 projects, with 0% false positives.
+   - TS type reference edges (Phase 8): the rerun gives the same findings. One risk score changes: zustand `943af08` goes from 41 to 49, because `devtools` and its module now use the changed `StoreApiWithDevtools` type.
 7. **Performance benchmark (`criterion`):** synthetic repositories of 100 and 500 files; the target is in §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) generates the repositories in memory: ¾ TypeScript and ¼ Python, each file importing from three earlier modules, with eight functions and a class. 5% of the files change (an operator and an added statement). It runs the whole `blastree analyze` pipeline except git: parsing the unchanged files, then parse, diff, call graph, blast radius and risk.
    - First measurement (Intel i7-11800H, Windows): 500 files in 130 ms with all 16 threads, 0.31 s with 4 threads (`RAYON_NUM_THREADS=4`, close to the runner's 4 vCPU); 100 files in 31 ms / 56 ms.
@@ -1490,6 +1498,11 @@ The phases are implemented in order; each phase is committed once its acceptance
 - **Work:** Go as the fourth language, in two steps. 7a: the grammar, the adapter (canonicalization, definitions, references, signatures, entry point hints), the file policy and the diff rules (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 7b: the call graph (module resolution with `go.mod`, a package as a directory, `SameModule` edges, the package API rule for `internal/` directories), then a gofmt corpus and Go pull requests in the regression set.
 - **Acceptance criteria:** gofmt-only changes are `Cosmetic`; the Go API rules of §6.7 and §6.8 are covered by tests; the browser extension's WASM still builds; in 7b, callers in other packages are found through imports.
 - **Status:** 7a is done. `tree-sitter-go` is pure C with no external scanner, and the WASM module builds with it. Tests: Go cases in `blastree-ast/tests/equivalence.rs` and `extraction.rs`, the diff scenario `go_api`, and Go signature rules in `signature.rs`. The call graph of 7b is done: the graph scenario `go_module` covers imports between packages, calls between the files of a package, receivers, an external test package, build variants, a dot import, a deleted exported function still called from another package, the `internal/` rule and the module root's public API; the `go.mod` parser is a unit test in `resolve.rs`. The gofmt corpus (§12.3) and the Go pull requests of the regression set (§12.6) are done too, so Phase 7 is complete.
+
+### Phase 8 — TypeScript Type Reference Edges
+- **Work:** type names in TS type positions become `TypeRef` references (§5.2) and graph edges (§7.1, §7.3), so the users of a changed exported interface or type enter its blast radius.
+- **Acceptance criteria:** direct, qualified (`ns.Order`) and generic-argument uses produce `Exact` edges; type parameters, mapped and inferred names that shadow a real type produce none; a deleted type still used in head gives a dangling reference at each use; the regression set keeps 0% false positives.
+- **Status:** done. Tests: `typescript_type_references` in `extraction.rs` and the graph scenario `ts_type_refs` (an interface losing a member, with users at hop 1 and 2, a test file, `implements Repo<Order>`, a namespace-qualified use, a deleted type alias still used, and shadowing type parameters). The regression set gives the same findings; only one risk score changes (§12.6).
 
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
@@ -1556,7 +1569,7 @@ The phases are implemented in order; each phase is committed once its acceptance
 
 ## Appendix B: Left for Later Versions
 
-- TS type reference edges (bringing the users of changed exported interfaces/types into the blast radius).
+- Type reference edges for Python annotations and Go types (TypeScript has them since Phase 8).
 - Monorepo workspace resolution (`package.json` workspaces, `pnpm-workspace.yaml`).
 - Treating template literals without substitutions as equivalent to strings.
 - Python implicit string concatenation (`"a" "b"` = `"ab"`).
