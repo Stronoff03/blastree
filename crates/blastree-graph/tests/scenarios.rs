@@ -253,3 +253,4 @@ scenario!(go_module);
 scenario!(ts_type_refs);
 scenario!(py_type_refs);
 scenario!(go_type_refs);
+scenario!(ts_workspaces);

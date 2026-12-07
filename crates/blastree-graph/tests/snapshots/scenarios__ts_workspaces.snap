@@ -1,0 +1,48 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+apps/web/src/lib/format.ts::label -> packages/core/src/money.ts::formatMoney [exact]
+apps/web/src/lib/format.ts::label -> packages/core/src/money.ts::roundMoney (ghost) [exact]
+apps/web/src/page.test.ts::<module> -> apps/web/src/lib/format.ts::label [exact]
+apps/web/src/page.tsx::Page -> apps/web/src/lib/format.ts::label [exact]
+apps/web/src/page.tsx::Page -> packages/core/src/pricing.ts::priceOf [same_module]
+apps/web/src/page.tsx::Page -> packages/ui/src/index.ts::PriceTag [exact]
+packages/core/src/pricing.ts::priceOf -> packages/core/src/pricing.ts::Order [exact]
+packages/ui/src/index.ts::PriceTag -> packages/core/src/pricing.ts::Order [same_module]
+packages/ui/src/index.ts::PriceTag -> packages/core/src/pricing.ts::priceOf [same_module]
+--- entry points ---
+packages/core/src/money.ts::formatMoney: PublicPackageExport
+packages/core/src/pricing.ts::Order: PublicPackageExport
+packages/core/src/pricing.ts::priceOf: PublicPackageExport
+packages/ui/src/index.ts::PriceTag: PublicPackageExport
+--- changes ---
+breaking_api deleted `roundMoney` in packages/core/src/money.ts #587fb52bc21679c5
+    - export_removed (breaking_api): exported `roundMoney` deleted
+    - dangling_reference (breaking_api): `roundMoney` is still referenced from apps/web/src/lib/format.ts:1, apps/web/src/lib/format.ts:4
+breaking_api updated `priceOf` in packages/core/src/pricing.ts #90d7ab780e2ceb55
+    - signature_changed (structural): added `currency: string`
+    - signature_changed (breaking_api): required parameter `currency` added
+    - return_or_throw_changed (behavioral): added `currency === "EUR" ? order.total * rate : order.total`
+--- blast radius ---
+packages/core/src/money.ts::roundMoney #587fb52bc21679c5
+  definite:
+    hop 1 apps/web/src/lib/format.ts::label L3 [exact] via label <- roundMoney
+    hop 2 apps/web/src/page.test.ts::<module> L1 [exact] test via <module> <- label <- roundMoney
+    hop 2 apps/web/src/page.tsx::Page L6 [exact] via Page <- label <- roundMoney
+  possible:
+  dangling:
+    apps/web/src/lib/format.ts:1:1
+    apps/web/src/lib/format.ts:4:22
+packages/core/src/pricing.ts::priceOf #90d7ab780e2ceb55
+  definite:
+    hop 1 apps/web/src/page.tsx::Page L6 [same_module] via Page <- priceOf
+    hop 1 packages/ui/src/index.ts::PriceTag L3 [same_module] entry=PublicPackageExport via PriceTag <- priceOf
+  possible:
+  dangling:
+--- risk ---
+breaking_change x2: +50
+direct_caller x3: +12
+entry_point x2: +20
+score 82 (high); unresolved dynamic calls 0, unresolved imports 0

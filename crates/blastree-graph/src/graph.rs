@@ -15,7 +15,10 @@ use crate::{
         DanglingGroup, Edge, EdgeConfidence, GraphError, GraphInput, GraphOptions, Location,
         SymbolKey,
     },
-    resolve::{ModuleRef, ModuleResolver, dirname, join, load_go_modules, load_tsconfig, ts_file},
+    resolve::{
+        ModuleRef, ModuleResolver, dirname, join, load_go_modules, load_tsconfigs, load_workspaces,
+        package_file,
+    },
 };
 
 /// Common method names that would connect unrelated code (SPEC §7.3).
@@ -37,13 +40,6 @@ const DEFAULT_TEST_PATTERNS: &[&str] = &[
     "**/conftest.py",
     "**/*_test.go",
 ];
-
-/// Build output directories whose sources usually live in `src/`.
-const BUILD_DIRS: &[&str] = &["dist/", "distribution/", "lib/", "build/", "out/"];
-/// Where `package_source` looks for the source of a build output path.
-const SOURCE_DIRS: &[&str] = &["src/", "source/"];
-/// Format folders inside a build directory (`dist/esm/index.js`).
-const FORMAT_DIRS: &[&str] = &["esm/", "cjs/", "mjs/", "types/"];
 
 #[derive(Debug, Clone)]
 pub(crate) struct NodeInfo {
@@ -213,11 +209,12 @@ pub fn build_graph(
         .collect();
 
     let modules = ModuleResolver {
-        ts: match &options.tsconfig {
-            Some(path) => load_tsconfig(input.project_files, path, &mut warnings),
-            None => load_tsconfig(input.project_files, "tsconfig.json", &mut warnings)
-                .or_else(|| load_tsconfig(input.project_files, "jsconfig.json", &mut warnings)),
-        },
+        ts: load_tsconfigs(
+            input.project_files,
+            options.tsconfig.as_deref(),
+            &mut warnings,
+        ),
+        workspaces: load_workspaces(input.project_files, &mut warnings),
         python_roots: python_roots(options, &head),
         go_modules: load_go_modules(input.project_files, &mut warnings),
     };
@@ -467,14 +464,17 @@ fn confidence(hops: u32) -> EdgeConfidence {
 }
 
 /// An import that must resolve inside the repository: a relative TS/JS or
-/// Python import, or a Go import path below one of the repository's modules.
+/// Python import, a TS/JS import of a workspace package, or a Go import path
+/// below one of the repository's modules.
 fn is_relative(ctx: &Context<'_, '_>, file: &FileIndex<'_>, module: &str) -> bool {
     if file.is_go {
         ctx.head.modules.is_internal_go(module)
     } else if file.is_python {
         module.starts_with('.')
     } else {
-        module.starts_with("./") || module.starts_with("../")
+        module.starts_with("./")
+            || module.starts_with("../")
+            || ctx.head.modules.is_workspace_import(module)
     }
 }
 
@@ -913,31 +913,7 @@ fn collect_strings(value: Option<&Value>, out: &mut Vec<String>) {
 
 /// The source file behind a `package.json` path such as `./dist/index.js`.
 fn package_source(resolver: &Resolver<'_, '_>, dir: &str, entry: &str) -> Option<String> {
-    let path = join(dir, entry)?;
-    let exists = |p: &str| resolver.table.head.contains_key(p);
-    let stem = |p: &str| {
-        p.rsplit_once('.')
-            .filter(|(_, ext)| !ext.contains('/'))
-            .map_or(p.to_string(), |(s, _)| s.to_string())
-    };
-    if let Some(file) = ts_file(&path, &exists).or_else(|| ts_file(&stem(&path), &exists)) {
-        return Some(file);
-    }
-    let relative = path
-        .strip_prefix(dir)
-        .unwrap_or(&path)
-        .trim_start_matches('/');
-    BUILD_DIRS.iter().find_map(|build| {
-        let rest = relative.strip_prefix(build)?;
-        let rest = FORMAT_DIRS
-            .iter()
-            .find_map(|f| rest.strip_prefix(f))
-            .unwrap_or(rest);
-        SOURCE_DIRS.iter().find_map(|source_dir| {
-            let source = join(dir, &format!("{source_dir}{rest}"))?;
-            ts_file(&stem(&source), &exists)
-        })
-    })
+    package_file(dir, entry, &|p: &str| resolver.table.head.contains_key(p))
 }
 
 #[cfg(test)]
