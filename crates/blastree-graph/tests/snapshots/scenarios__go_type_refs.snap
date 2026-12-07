@@ -1,0 +1,46 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+checkout/checkout.go::Checkout -> pricing/discount.go::Quote [exact]
+checkout/checkout.go::Checkout -> pricing/discount.go::Discounted [exact]
+legacy/legacy.go::Find -> models/order.go::OrderID (ghost) [exact]
+models/repo.go::Repo -> models/order.go::Order [same_module]
+models/repo.go::Repo.Get -> models/order.go::Order [same_module]
+pricing/discount.go::Quote -> models/order.go::Order [exact]
+pricing/discount.go::Discounted -> pricing/discount.go::Quote [exact]
+pricing/discount.go::Discounted -> pricing/pricing.go::PriceOf [same_module]
+pricing/pricing.go::PriceOf -> models/order.go::Order [exact]
+pricing/pricing_test.go::TestPrice -> models/order.go::Order [exact]
+pricing/pricing_test.go::TestPrice -> pricing/pricing.go::PriceOf [same_module]
+--- entry points ---
+--- changes ---
+breaking_api updated `Order` in models/order.go #a83bcd5ee09ec322
+    - statement_deleted (breaking_api): removed `Coupon string`
+breaking_api deleted `OrderID` in models/order.go #9a7291a809191fd7
+    - export_removed (breaking_api): exported `OrderID` deleted
+    - dangling_reference (breaking_api): `OrderID` is still referenced from legacy/legacy.go:5
+--- blast radius ---
+models/order.go::Order #a83bcd5ee09ec322
+  definite:
+    hop 1 models/repo.go::Repo L3 [same_module] via Repo <- Order
+    hop 1 models/repo.go::Repo.Get L7 [same_module] via Repo.Get <- Order
+    hop 1 pricing/discount.go::Quote L5 [exact] via Quote <- Order
+    hop 1 pricing/pricing.go::PriceOf L5 [exact] via PriceOf <- Order
+    hop 1 pricing/pricing_test.go::TestPrice L9 [exact] test via TestPrice <- Order
+    hop 2 checkout/checkout.go::Checkout L5 [exact] via Checkout <- Quote <- Order
+    hop 2 pricing/discount.go::Discounted L10 [exact] via Discounted <- Quote <- Order
+  possible:
+  dangling:
+models/order.go::OrderID #9a7291a809191fd7
+  definite:
+    hop 1 legacy/legacy.go::Find L5 [exact] via Find <- OrderID
+  possible:
+  dangling:
+    legacy/legacy.go:5:14
+--- risk ---
+breaking_change x2: +50
+direct_caller x5: +20
+indirect_caller x2: +4
+score 74 (high); unresolved dynamic calls 0, unresolved imports 0

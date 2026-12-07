@@ -268,7 +268,7 @@ pub enum ReferenceKind {
     Decorator { qualifier: Option<String> },  // `@cache`; `@app.get("/x")` için Some("app")
     ValueRef,                             // Değer olarak geçilen ad: `app.get("/x", handler)`
     Extends,                              // `class A extends B` / `class A(B)`
-    TypeRef { qualifier: Option<String> }, // TS: tip konumundaki bir tip adı: `x: Order`; `ns.Order` için Some("ns")
+    TypeRef { qualifier: Option<String> }, // tip konumundaki bir tip adı (TS, Python açıklamaları, Go): `x: Order`; `ns.Order` için Some("ns")
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -994,6 +994,15 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 - Bir `TypeRef` bir `ValueRef` gibi çözülür: aynı dosya, import'lar (`import type` dahil), barrel'lar ve namespace import'ları üzerinden; çözülemezse kenar üretmez (heuristic yok). Çözümleyici tip ve değer ad alanlarını ayırmaz: aynı kapsamda aynı adlı bir tip ve bir değer tek düğümü paylaşır.
 - Böylece bir tipin kullanıcıları etki alanına girer: export edilmiş bir arayüz veya tipteki `BreakingApi` kategorili bir değişiklik (silinen veya değişen üye, §6.6) bir tohumdur ve imzası, alanları veya gövdesi tipi anan her sembol etkilenir (1. adım), arkalarında da çağırıcıları. Head'de hâlâ anılırken silinen veya yeniden adlandırılan bir tip, yalnızca import'ta değil her kullanımda sarkan referans verir. `Structural` kalan tip değişiklikleri (eklenen bir üye veya §6.7'deki paket API kuralının düşürdüğü bir `BreakingApi` değişikliği) önceden olduğu gibi tohum değildir.
 
+**Python tip referansları:**
+- Bir açıklamadaki (annotation) ad bir `TypeRef` referansıdır: parametre, dönüş ve değişken açıklamaları (sınıf öznitelikleri dahil), bunların alt simgeleri (`list[Order]`, `Optional[Order]`, `Order | None`) ve bir `type Alias = ...` deyiminin sağ tarafı. `models.Order` `models` niteleyicili tek bir referanstır. Düz noktalı bir ad içeren string açıklama (`-> "Order"`, `list["models.Order"]`) ileri referanstır (forward reference) ve aynı şekilde okunur; diğer string'ler ad değildir.
+- Referans olmayanlar: açıklama içindeki bir çağrı (`Annotated[int, Field(gt=0)]`: `Field` bir `Call`'dur), taban sınıf (`Extends` referansı), `type Alias = ...` ile tanımlanan ad ve kapsamdaki bir PEP 695 tip parametresi (`def first[T]`, `class Box[T]`, `type Pair[T] = ...`). `type` deyimi bir tanım değildir: referansları çevreleyen kapsama, genellikle `<module>`'e aittir.
+- Çözümleme TypeScript'teki gibidir: bir `ValueRef` gibi, heuristic olmadan. `Optional` veya `list` repoda hiçbir şeye çözülmez ve kenar üretmez.
+
+**Go tip referansları:**
+- Tip konumundaki bir tip adı bir `TypeRef` referansıdır: alan, parametre, sonuç ve değişken tipleri; map, slice, kanal, işaretçi ve fonksiyon tipleri; tip argümanları, tip doğrulamaları (`v.(Order)`, type assertion), `make([]Order, n)`; arayüz metot imzaları ve bir tip bildirimi veya takma adın sağ tarafı. `models.Order` (`qualified_type`) `models` niteleyicili tek bir referanstır ve `models.F()` gibi çözülür.
+- Referans olmayanlar: tanımlanan ad (`type Order struct`), bileşik literal'in tipi (`Order{}` bir `New` referansıdır), gömülü alan veya gömülü arayüz (`Extends` referansı), metodun alıcı tipi (metot zaten ona aittir) ve kapsamdaki bir tip parametresi; jenerik bir alıcının tanımladıkları dahil (`func (l *List[T]) Push(v T)`).
+
 **Go'ya özgü kurallar:**
 - **Alıcılar (receiver):** `func (c *Client) Do()` içinde `c.helper()`, paketin herhangi bir dosyasında tanımlanmış olabilen `Client.helper` metoduna çözülür (başka dosyadan ise `SameModule`). Go'da `this` yoktur; alıcı sıradan bir addır, bu yüzden `this`/`self`/`super` özel anlam taşımaz.
 - **Gömülü alanlar** (`type Server struct { Handler }`) ve gömülü arayüzler taban sınıf gibi davranır: yükseltilen (promoted) metotları kalıtılmış üyelerdir.
@@ -1410,6 +1419,7 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - Son çalıştırma: 16 PR'da 5 bulgu, hepsi doğru (%0 yanlış pozitif); kasıtlı kırıcı değişikliklerin hepsi yakalanıyor.
    - Go (Faz 7b): 7 projeden (chi, cobra, gin, zap, echo, testify, logrus) 15 sıradan PR ve 4 kasıtlı kırıcı PR. Sıradan PR'lar hiç `BreakingApi` bulgusu vermez; `internal/` altında silinen export edilmiş bir fonksiyonu paket API kuralı düşürür. 4 kırıcı PR 11 bulgu verir, hepsi doğru. Setin tamamı artık 15 projeden 35 PR'dır ve yanlış pozitif oranı %0'dır.
    - TS tip referansı kenarları (Faz 8): yeniden çalıştırma aynı bulguları verir. Tek bir risk puanı değişir: zustand `943af08` 41'den 49'a çıkar, çünkü `devtools` ve modülü artık değişen `StoreApiWithDevtools` tipini kullanır.
+   - Python ve Go tip referansı kenarları (Faz 9): yeniden çalıştırma aynı bulguları verir. Tek bir risk puanı değişir: logrus `897f3dd` 25'ten 21'e iner, çünkü `logrus_test.go` içindeki bir test yeniden adlandırılan `FieldLogger`'ı parametre tipi olarak alır; böylece tohum artık bir testle kapsanır (§7.7).
 7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) repoları bellekte üretir: ¾ TypeScript, ¼ Python; her dosya önceki üç modülden import eder, sekiz fonksiyon ve bir sınıf içerir. Dosyaların %5'i değişir (bir operatör ve eklenen bir deyim). git hariç `blastree analyze` akışının tamamı çalışır: değişmeyen dosyaların parse'ı, ardından parse, diff, çağrı grafiği, etki alanı ve risk.
    - İlk ölçüm (Intel i7-11800H, Windows): 500 dosya 16 iş parçacığıyla 130 ms, 4 iş parçacığıyla 0,31 sn (`RAYON_NUM_THREADS=4`, runner'ın 4 vCPU'suna yakın); 100 dosya 31 ms / 56 ms.
@@ -1472,6 +1482,11 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - **Yapılacaklar:** TS tip konumlarındaki tip adları `TypeRef` referansları (§5.2) ve graf kenarları (§7.1, §7.3) olur; böylece değişen export edilmiş bir arayüz veya tipin kullanıcıları etki alanına girer.
 - **Kabul kriteri:** Doğrudan, nitelikli (`ns.Order`) ve jenerik argüman kullanımları `Exact` kenar üretir; gerçek bir tipi gölgeleyen tip parametreleri, eşlenmiş ve çıkarılan adlar kenar üretmez; head'de hâlâ kullanılan silinmiş bir tip her kullanımda sarkan referans verir; regresyon seti %0 yanlış pozitifi korur.
 - **Durum:** Tamam. Testler: `extraction.rs` içindeki `typescript_type_references` ve `ts_type_refs` graph senaryosu (üye kaybeden bir arayüz, 1. ve 2. adımda kullanıcılar, bir test dosyası, `implements Repo<Order>`, namespace ile nitelikli bir kullanım, hâlâ kullanılan silinmiş bir tip takma adı ve gölgeleyen tip parametreleri). Regresyon seti aynı bulguları verir; yalnızca bir risk puanı değişir (§12.6).
+
+### Faz 9 — Python ve Go Tip Referansı Kenarları
+- **Yapılacaklar:** Python açıklamalarındaki ve Go tip konumlarındaki adlar, Faz 8'deki TypeScript tipleri gibi `TypeRef` referansları (§5.2, §7.3) olur.
+- **Kabul kriteri:** Doğrudan, nitelikli (`models.Order`) ve iç içe kullanımlar (`list[Order]`, `map[string]Order`) kenar üretir, Python ileri referansları da öyle; gerçek bir tipi gölgeleyen PEP 695 ve Go tip parametreleri, Go jenerik alıcıları dahil, kenar üretmez; head'de hâlâ kullanılan silinmiş bir tip her kullanımda sarkan referans verir; regresyon seti %0 yanlış pozitifi korur.
+- **Durum:** Tamam. Testler: `extraction.rs` içindeki `python_type_references` ve `go_type_references`, ve `py_type_refs` ile `go_type_refs` graph senaryoları (alan kaybeden bir sınıf veya struct, 1. ve 2. adımda kullanıcılar, bir test dosyası, nitelikli bir kullanım, bir ileri referans veya aynı paketteki bir metot, hâlâ kullanılan silinmiş bir tip ve gölgeleyen tip parametreleri). Regresyon seti aynı bulguları verir; yalnızca bir risk puanı değişir (§12.6).
 
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
@@ -1538,7 +1553,6 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 
 ## Ek B: Sonraki Sürümlere Bırakılan Konular
 
-- Python açıklamaları ve Go tipleri için tip referansı kenarları (TypeScript'te Faz 8'den beri var).
 - Monorepo workspace çözümlemesi (`package.json` workspaces, `pnpm-workspace.yaml`).
 - Yerine koyma içermeyen template literal'lerin string ile eşdeğer sayılması.
 - Python örtük string birleştirmesi (`"a" "b"` = `"ab"`).

@@ -278,7 +278,7 @@ pub enum ReferenceKind {
     Decorator { qualifier: Option<String> },  // `@cache`; Some("app") for `@app.get("/x")`
     ValueRef,                             // A name passed as a value: `app.get("/x", handler)`
     Extends,                              // `class A extends B` / `class A(B)`
-    TypeRef { qualifier: Option<String> }, // TS: a type name in a type position: `x: Order`; Some("ns") for `ns.Order`
+    TypeRef { qualifier: Option<String> }, // a type name in a type position (TS, Python annotations, Go): `x: Order`; Some("ns") for `ns.Order`
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1025,6 +1025,15 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 - A `TypeRef` is resolved like a `ValueRef`: through the same file, imports (`import type` included), barrels and namespace imports; unresolved, it produces no edge (no heuristic). The resolver does not tell the type and value namespaces apart: a type and a value of the same name in one scope share a node.
 - So the users of a type enter its blast radius: a change of category `BreakingApi` to an exported interface or type (a deleted or updated member, §6.6) is a seed, and every symbol whose signature, fields or body names the type is affected (hop 1), with their callers behind them. A type deleted or renamed while head still names it gives a dangling reference at every use, not only at the import. Type changes that stay `Structural` (an added member, or a `BreakingApi` change demoted by the package API rule of §6.7) are not seeds, as before.
 
+**Python type references:**
+- A name in an annotation is a `TypeRef` reference: parameter, return and variable annotations (class attributes included), their subscripts (`list[Order]`, `Optional[Order]`, `Order | None`) and the right side of a `type Alias = ...` statement. `models.Order` is one reference with the qualifier `models`. A string annotation holding a plain dotted name (`-> "Order"`, `list["models.Order"]`) is a forward reference, read the same way; any other string is not a name.
+- Not references: a call inside an annotation (`Annotated[int, Field(gt=0)]`: `Field` is a `Call`), a base class (an `Extends` reference), the name declared by `type Alias = ...` and a PEP 695 type parameter in scope (`def first[T]`, `class Box[T]`, `type Pair[T] = ...`). A `type` statement is not a definition: its references belong to the enclosing scope, usually `<module>`.
+- Resolution is as in TypeScript: like a `ValueRef`, with no heuristic. `Optional` or `list` resolve to nothing in the repository and produce no edge.
+
+**Go type references:**
+- A type name in a type position is a `TypeRef` reference: field, parameter, result and variable types, map, slice, channel, pointer and function types, type arguments, type assertions (`v.(Order)`), `make([]Order, n)`, interface method signatures and the right side of a type declaration or alias. `models.Order` (`qualified_type`) is one reference with the qualifier `models`, resolved like `models.F()`.
+- Not references: the declared name (`type Order struct`), the type of a composite literal (`Order{}` is a `New` reference), an embedded field or embedded interface (an `Extends` reference), a method's receiver type (the method already belongs to it) and a type parameter in scope, including those a generic receiver declares (`func (l *List[T]) Push(v T)`).
+
 **Go specifics:**
 - **Receivers:** in `func (c *Client) Do()`, `c.helper()` resolves to the method `Client.helper`, which may be declared in any file of the package (`SameModule` from another file). Go has no `this`; the receiver is an ordinary name, so `this`/`self`/`super` get no special meaning.
 - **Embedded fields** (`type Server struct { Handler }`) and embedded interfaces act like base classes: their promoted methods are inherited members.
@@ -1441,6 +1450,7 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
    - Final run: 5 findings over the 16 pull requests, all correct (0% false positives), and every intentional break is caught.
    - Go (Phase 7b): 15 ordinary pull requests and 4 intentional breaks from 7 projects (chi, cobra, gin, zap, echo, testify, logrus). The ordinary ones give no `BreakingApi` finding; an exported function deleted under `internal/` is demoted by the package API rule. The 4 breaks give 11 findings, all correct. The whole set is now 35 pull requests from 15 projects, with 0% false positives.
    - TS type reference edges (Phase 8): the rerun gives the same findings. One risk score changes: zustand `943af08` goes from 41 to 49, because `devtools` and its module now use the changed `StoreApiWithDevtools` type.
+   - Python and Go type reference edges (Phase 9): the rerun gives the same findings. One risk score changes: logrus `897f3dd` goes from 25 to 21, because a test in `logrus_test.go` takes the renamed `FieldLogger` as a parameter type, so the seed is now covered by a test (§7.7).
 7. **Performance benchmark (`criterion`):** synthetic repositories of 100 and 500 files; the target is in §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) generates the repositories in memory: ¾ TypeScript and ¼ Python, each file importing from three earlier modules, with eight functions and a class. 5% of the files change (an operator and an added statement). It runs the whole `blastree analyze` pipeline except git: parsing the unchanged files, then parse, diff, call graph, blast radius and risk.
    - First measurement (Intel i7-11800H, Windows): 500 files in 130 ms with all 16 threads, 0.31 s with 4 threads (`RAYON_NUM_THREADS=4`, close to the runner's 4 vCPU); 100 files in 31 ms / 56 ms.
@@ -1503,6 +1513,11 @@ The phases are implemented in order; each phase is committed once its acceptance
 - **Work:** type names in TS type positions become `TypeRef` references (§5.2) and graph edges (§7.1, §7.3), so the users of a changed exported interface or type enter its blast radius.
 - **Acceptance criteria:** direct, qualified (`ns.Order`) and generic-argument uses produce `Exact` edges; type parameters, mapped and inferred names that shadow a real type produce none; a deleted type still used in head gives a dangling reference at each use; the regression set keeps 0% false positives.
 - **Status:** done. Tests: `typescript_type_references` in `extraction.rs` and the graph scenario `ts_type_refs` (an interface losing a member, with users at hop 1 and 2, a test file, `implements Repo<Order>`, a namespace-qualified use, a deleted type alias still used, and shadowing type parameters). The regression set gives the same findings; only one risk score changes (§12.6).
+
+### Phase 9 — Python and Go Type Reference Edges
+- **Work:** names in Python annotations and Go type positions become `TypeRef` references (§5.2, §7.3), as TypeScript types did in Phase 8.
+- **Acceptance criteria:** direct, qualified (`models.Order`) and nested uses (`list[Order]`, `map[string]Order`) produce edges, as do Python forward references; PEP 695 and Go type parameters that shadow a real type produce none, Go generic receivers included; a deleted type still used in head gives a dangling reference at each use; the regression set keeps 0% false positives.
+- **Status:** done. Tests: `python_type_references` and `go_type_references` in `extraction.rs`, and the graph scenarios `py_type_refs` and `go_type_refs` (a class or struct losing a field, with users at hop 1 and 2, a test file, a qualified use, a forward reference or a same-package method, a deleted type still used, and shadowing type parameters). The regression set gives the same findings; only one risk score changes (§12.6).
 
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
@@ -1569,7 +1584,6 @@ The phases are implemented in order; each phase is committed once its acceptance
 
 ## Appendix B: Left for Later Versions
 
-- Type reference edges for Python annotations and Go types (TypeScript has them since Phase 8).
 - Monorepo workspace resolution (`package.json` workspaces, `pnpm-workspace.yaml`).
 - Treating template literals without substitutions as equivalent to strings.
 - Python implicit string concatenation (`"a" "b"` = `"ab"`).

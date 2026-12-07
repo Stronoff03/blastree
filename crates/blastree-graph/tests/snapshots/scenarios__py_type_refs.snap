@@ -1,0 +1,46 @@
+---
+source: crates/blastree-graph/tests/scenarios.rs
+expression: "render(& result, graph)"
+---
+--- edges ---
+app/cart.py::Cart -> app/models.py::Order [exact]
+app/cart.py::Cart -> app/models.py::Customer [exact]
+app/cart.py::empty_cart -> app/cart.py::Cart [exact]
+app/cart.py::empty_cart -> app/models.py::Customer [exact]
+app/checkout.py::checkout -> app/pricing.py::price_of [exact]
+app/legacy.py::find_order -> app/models.py::OrderId (ghost) [exact]
+app/pricing.py::price_of -> app/models.py::Order [exact]
+app/pricing.py::discounted -> app/models.py::Order [exact]
+tests/test_pricing.py::test_price -> app/models.py::Order [exact]
+tests/test_pricing.py::test_price -> app/pricing.py::price_of [exact]
+--- entry points ---
+--- changes ---
+behavioral updated `Order` in app/models.py #b4d8a78dccc259e7
+    - statement_deleted (behavioral): removed `coupon: str | None = None`
+breaking_api deleted `OrderId` in app/models.py #f0d64631a7462c53
+    - export_removed (breaking_api): exported `OrderId` deleted
+    - dangling_reference (breaking_api): `OrderId` is still referenced from app/legacy.py:1, app/legacy.py:4
+--- blast radius ---
+app/models.py::Order #b4d8a78dccc259e7
+  definite:
+    hop 1 app/cart.py::Cart L4 [exact] via Cart <- Order
+    hop 1 app/pricing.py::discounted L8 [exact] via discounted <- Order
+    hop 1 app/pricing.py::price_of L4 [exact] via price_of <- Order
+    hop 1 tests/test_pricing.py::test_price L5 [exact] test via test_price <- Order
+    hop 2 app/cart.py::empty_cart L9 [exact] via empty_cart <- Cart <- Order
+    hop 2 app/checkout.py::checkout L4 [exact] via checkout <- price_of <- Order
+  possible:
+  dangling:
+app/models.py::OrderId #f0d64631a7462c53
+  definite:
+    hop 1 app/legacy.py::find_order L4 [exact] via find_order <- OrderId
+  possible:
+  dangling:
+    app/legacy.py:1:1
+    app/legacy.py:4:26
+--- risk ---
+breaking_change x1: +25
+behavioral_change x1: +8
+direct_caller x4: +16
+indirect_caller x2: +4
+score 53 (medium); unresolved dynamic calls 0, unresolved imports 0
