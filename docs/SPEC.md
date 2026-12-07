@@ -557,7 +557,7 @@ pub enum RiskTermKind {
 pub struct GraphInput<'a> {
     pub head: &'a [&'a ParsedFile],      // Every supported source file in the head tree
     pub base: &'a [&'a ParsedFile],      // Base versions of the files the pull request changed or deleted
-    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json, go.mod (head)
+    pub project_files: &'a BTreeMap<String, String>, // package.json, pnpm-workspace.yaml, tsconfig.json, jsconfig.json, go.mod (head)
 }
 
 pub struct GraphOptions {
@@ -566,7 +566,7 @@ pub struct GraphOptions {
     pub stoplist_extra: Vec<String>,
     pub test_patterns: Option<Vec<String>>,   // None: the defaults of §7.6
     pub entry_points: EntryPointConfig,       // files / decorators / call_patterns
-    pub tsconfig: Option<String>,             // None: tsconfig.json, else jsconfig.json
+    pub tsconfig: Option<String>,             // None: the nearest tsconfig.json (else jsconfig.json) above each file
     pub python_source_roots: Option<Vec<String>>, // None: the root + src (if present)
 }
 
@@ -952,7 +952,7 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 
 ### 7.1. Indexing
 
-- `blastree-git` provides, in memory, the contents of every supported and non-excluded file in the head tree (`Vec<(path, contents)>`); `blastree-graph` never touches the file system. `package.json`, `tsconfig.json`, `jsconfig.json` and `go.mod` arrive as text in `project_files`.
+- `blastree-git` provides, in memory, the contents of every supported and non-excluded file in the head tree (`Vec<(path, contents)>`); `blastree-graph` never touches the file system. `package.json`, `pnpm-workspace.yaml`, `tsconfig.json`, `jsconfig.json` and `go.mod` arrive as text in `project_files`.
 - Files reach `blastree-graph` parsed (`ParsedFile`). Unchanged files are parsed once; for changed files, the head parse from the diff stage is reused. Reference resolution runs in parallel per file with `rayon` (the `parallel` feature); results are merged in file path order.
 
 **Graph:** a compact adjacency list of its own (node indices, edges deduplicated with a `BTreeMap`, each node's callers in key order). `petgraph` is not needed: the graph is used only for BFS over incoming edges, and the deterministic order is maintained by hand. An edge `A → B` means "A depends on B (calls, instantiates, renders, inherits from, or uses it as a value or a type)".
@@ -969,7 +969,7 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 
 **TypeScript / JavaScript**
 1. Relative specifiers (`./`, `../`): in order, the exact path; the extensions `.ts .tsx .d.ts .js .jsx .mjs .cjs .mts .cts`; `/index.(ts|tsx|js|jsx)`. When the specifier ends with `.js/.mjs/.cjs/.jsx`, the TS counterpart (`.ts/.mts/.cts/.tsx`) is tried too (the ESM TypeScript pattern).
-2. Non-relative specifiers: `compilerOptions.baseUrl` and `paths` in `tsconfig.json`/`jsconfig.json` (JSONC: comments and trailing commas tolerated; an in-repo `extends` chain is followed). If that fails, the specifier is taken to be an external package (no edge).
+2. Non-relative specifiers: `compilerOptions.paths`, then `baseUrl`, of the nearest `tsconfig.json`/`jsconfig.json` above the importing file (JSONC: comments and trailing commas tolerated; an in-repo `extends` chain is followed). Then the packages of the repository's workspaces (monorepos): `@acme/core` and `@acme/core/money` resolve to the source files of the workspace package named `@acme/core`. If all of that fails, the specifier is taken to be an external package (no edge).
 3. Barrel re-exports (`export * from`, `export { x } from`) are followed for at most 5 levels.
 4. CommonJS `require("./x")` is treated as a `Namespace` import, best effort.
 
@@ -988,10 +988,13 @@ With this method, in a function whose 100 lines were reformatted but whose singl
 
 **Implementation details**
 - `paths` patterns contain at most one `*`; when several patterns match, the one with the longest prefix wins, as in tsc. Targets are relative to `baseUrl`, or, without `baseUrl`, to the directory of the tsconfig that defines `paths`. `extends` is followed only for in-repo relative paths (at most 10 levels; in the array form the last element is the nearest base); package bases such as `@tsconfig/node18` are ignored. A tsconfig that cannot be parsed becomes a warning.
+- tsconfig scope: a tsconfig applies to the files below its directory, and the nearest one wins, as each package of a monorepo has its own; in a directory with both, `tsconfig.json` wins over `jsconfig.json`. `[typescript] tsconfig` (§9) names one config that applies to every file instead.
+- Workspaces: the `workspaces` field of a `package.json` (an array, or an object with a `packages` array) and the `packages` list of a `pnpm-workspace.yaml` declare them, as globs relative to the declaring file (`*` does not cross `/`; a leading `!` excludes). As in npm and pnpm, a pattern `p` is matched as `p/package.json`, so `!**/test/**` also excludes a package directly in a `test` directory. Every `package.json` with a `name` in a matching directory, other than the declaring one, is a workspace package; when two share a name, the first path wins and a warning is given.
+- Workspace package files: a subpath (`.` for the package itself, `./money`) is looked up in `exports` (an exact key, else the `*` pattern with the longest prefix; every target string under the conditions is a candidate, `null` gives none). Without a match, the main entry tries `source`, `module`, `main`, `types` and `typings`, then `src/index` and `index`; another subpath tries the path itself, then the same path under `src/`. A target in a build directory maps back to its source as for package entries (§7.6): `./dist/esm/index.js` and `./dist/types/index.d.ts` → `src/index.ts`.
 - Python: `import a.b` binds `a` locally; a call `a.b.f()` descends from package `a` into submodule `b`. Directories without `__init__.py` count as namespace packages. When a name is looked up in a module, the order is: submodule, module-level definition, an import binding in that module (an indirect step), modules of `from m import *` (an indirect step).
 - Go: an import binds the name of the last path element, skipping a major version (`gopkg.in/yaml.v3` → `yaml`, `github.com/a/b/v2` → `b`), unless it has an alias; `_` imports bind nothing. A `go.mod` without a `module` line becomes a warning. A module declared by a `go.mod` wins over a `replace` of the same path.
 - Every indirect step, including barrels, Python import chains and inheritance, is followed for at most 5 levels.
-- **Relative** imports that resolve to no file are counted as `unresolved_imports`; non-relative ones are taken to be external packages and not counted. In Go, an import path inside one of the repository's modules counts as relative.
+- **Relative** imports that resolve to no file are counted as `unresolved_imports`; non-relative ones are taken to be external packages and not counted. In Go, an import path inside one of the repository's modules counts as relative, as does an import of a workspace package in TS/JS.
 
 ### 7.3. Edge Resolution and Confidence Levels
 
@@ -1082,7 +1085,7 @@ The graph is built from the head tree, but a symbol that was deleted, renamed or
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
 
 **Implementation details**
-- `package.json` (at the root or in subdirectories): the `<module>` of `bin` files is `Main`; the exports of the `main`/`module`/`exports` files (every string value, including nested conditional export objects) are `PublicPackageExport`. Build output paths are mapped back to sources: first the path itself and its extensionless form are tried in TS order, then a `dist/`, `distribution/`, `lib/`, `build/` or `out/` prefix (and an `esm/`, `cjs/`, `mjs/` or `types/` folder right after it) is replaced with `src/` or `source/` (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`). The entry files, the files they reach through `export *`, and every `PublicPackageExport` symbol form the package API of §6.7. Re-exports of the entry file are followed: the exports of a target file opened with `export * from`, and the symbols opened with `export { x } from`, become `PublicPackageExport` as well.
+- `package.json` (at the root or in subdirectories): the `<module>` of `bin` files is `Main`; the exports of the `main`/`module`/`exports` files (every string value, including nested conditional export objects) are `PublicPackageExport`. Build output paths are mapped back to sources: first the path itself and its extensionless form are tried in TS order, then a `dist/`, `distribution/`, `lib/`, `build/` or `out/` prefix (and an `esm/`, `cjs/`, `mjs/` or `types/` folder right after it) is replaced with `src/` or `source/` (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`); a declaration file loses its whole extension (`dist/index.d.ts` → `src/index.ts`). The entry files, the files they reach through `export *`, and every `PublicPackageExport` symbol form the package API of §6.7. Re-exports of the entry file are followed: the exports of a target file opened with `export * from`, and the symbols opened with `export { x } from`, become `PublicPackageExport` as well.
 - Go: the exported top-level names of the non-test files at a module's root directory become `PublicPackageExport`.
 - A Python top-level package is an `__init__.py` directly below a source root. Its top-level exports, and the symbols its import bindings not starting with `_` resolve to, become `PublicPackageExport` (`from .pricing import total` → `pricing.total`).
 - The `<module>` and exports of a file matching the `[entry_points] files` glob; a definition decorated with one of `decorators` (e.g. `app.route`); and a handler passed as the last argument to a `call_patterns` call (e.g. `app.get`; resolved if a name, the symbol containing the call if an inline function) become `Configured`.
@@ -1451,6 +1454,7 @@ Mandatory CI rules for the whole repository (Linux + Windows): `cargo fmt --all 
    - Go (Phase 7b): 15 ordinary pull requests and 4 intentional breaks from 7 projects (chi, cobra, gin, zap, echo, testify, logrus). The ordinary ones give no `BreakingApi` finding; an exported function deleted under `internal/` is demoted by the package API rule. The 4 breaks give 11 findings, all correct. The whole set is now 35 pull requests from 15 projects, with 0% false positives.
    - TS type reference edges (Phase 8): the rerun gives the same findings. One risk score changes: zustand `943af08` goes from 41 to 49, because `devtools` and its module now use the changed `StoreApiWithDevtools` type.
    - Python and Go type reference edges (Phase 9): the rerun gives the same findings. One risk score changes: logrus `897f3dd` goes from 25 to 21, because a test in `logrus_test.go` takes the renamed `FieldLogger` as a parameter type, so the seed is now covered by a test (§7.7).
+   - Monorepo check (Phase 10, not part of the set): five TanStack Query commits (a pnpm workspace of 27 library packages plus examples and integrations) give the same findings with and without workspace resolution, and no new unresolved import. The blast radius now crosses packages: a change to `hydrate` in `query-core` reaches 296 definite users instead of 3, in the React, Preact, Vue, Solid and Lit packages and the examples.
 7. **Performance benchmark (`criterion`):** synthetic repositories of 100 and 500 files; the target is in §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) generates the repositories in memory: ¾ TypeScript and ¼ Python, each file importing from three earlier modules, with eight functions and a class. 5% of the files change (an operator and an added statement). It runs the whole `blastree analyze` pipeline except git: parsing the unchanged files, then parse, diff, call graph, blast radius and risk.
    - First measurement (Intel i7-11800H, Windows): 500 files in 130 ms with all 16 threads, 0.31 s with 4 threads (`RAYON_NUM_THREADS=4`, close to the runner's 4 vCPU); 100 files in 31 ms / 56 ms.
@@ -1519,6 +1523,11 @@ The phases are implemented in order; each phase is committed once its acceptance
 - **Acceptance criteria:** direct, qualified (`models.Order`) and nested uses (`list[Order]`, `map[string]Order`) produce edges, as do Python forward references; PEP 695 and Go type parameters that shadow a real type produce none, Go generic receivers included; a deleted type still used in head gives a dangling reference at each use; the regression set keeps 0% false positives.
 - **Status:** done. Tests: `python_type_references` and `go_type_references` in `extraction.rs`, and the graph scenarios `py_type_refs` and `go_type_refs` (a class or struct losing a field, with users at hop 1 and 2, a test file, a qualified use, a forward reference or a same-package method, a deleted type still used, and shadowing type parameters). The regression set gives the same findings; only one risk score changes (§12.6).
 
+### Phase 10 — Monorepo Workspaces
+- **Work:** TS/JS imports of workspace packages (`package.json` `workspaces`, `pnpm-workspace.yaml`) resolve to the packages' source files, and each file uses the nearest tsconfig (§7.2), so a change in one package reaches its users in the others.
+- **Acceptance criteria:** a package name and its subpaths resolve through `exports` (exact keys, `*` patterns, conditions), the entry fields or the source layout, with build outputs and declaration files mapped back to sources; workspace globs with `!` exclusions are honored; a nested tsconfig's `paths` win over the root's; a name that only shares a prefix with a package (`@acme/core-extra`) stays external; the regression set keeps the same findings.
+- **Status:** done. Tests: the resolver unit tests `npm_workspaces`, `pnpm_workspace_lists`, `workspace_package_entries`, `nearest_tsconfig_wins` and `package_file_maps_declarations_to_sources`, and the graph scenario `ts_workspaces` (a pnpm workspace whose shared package changes a signature and deletes an export, used from a UI package and an app with its own tsconfig `paths`, plus a fixture package excluded by a `!` pattern). The regression set gives the same findings; on TanStack Query the blast radius crosses packages (§12.6).
+
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
 
@@ -1584,7 +1593,6 @@ The phases are implemented in order; each phase is committed once its acceptance
 
 ## Appendix B: Left for Later Versions
 
-- Monorepo workspace resolution (`package.json` workspaces, `pnpm-workspace.yaml`).
 - Treating template literals without substitutions as equivalent to strings.
 - Python implicit string concatenation (`"a" "b"` = `"ab"`).
 - Recognizing function ↔ method conversions (moving into a class) as moves.

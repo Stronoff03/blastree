@@ -1,4 +1,5 @@
-//! Module resolution for TypeScript/JavaScript, Python and Go (SPEC §7.2).
+//! Module resolution for TypeScript/JavaScript, Python and Go (SPEC §7.2),
+//! including the packages of JS/TS monorepo workspaces.
 //!
 //! Paths are repository-relative with `/` separators; the root directory is
 //! the empty string. Whether a file exists is asked through a callback, so the
@@ -6,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use serde_json::Value;
 
 /// A resolved module. TypeScript modules are files; a Python module is a file,
@@ -61,6 +63,16 @@ const TS_SOURCE_FOR_JS: [(&str, &[&str]); 4] = [
 ];
 const MAX_EXTENDS: usize = 10;
 
+/// Build output directories whose sources usually live in `src/`.
+const BUILD_DIRS: &[&str] = &["dist/", "distribution/", "lib/", "build/", "out/"];
+/// Where `package_file` looks for the source of a build output path.
+const SOURCE_DIRS: &[&str] = &["src/", "source/"];
+/// Format folders inside a build directory (`dist/esm/index.js`).
+const FORMAT_DIRS: &[&str] = &["esm/", "cjs/", "mjs/", "types/"];
+/// `package.json` fields naming the main entry of a workspace package, in
+/// the order they are tried when there is no usable `exports`.
+const ENTRY_FIELDS: &[&str] = &["source", "module", "main", "types", "typings"];
+
 /// `compilerOptions.baseUrl` and `paths` of the effective tsconfig.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct TsConfig {
@@ -71,8 +83,25 @@ pub(crate) struct TsConfig {
     pub paths_base: String,
 }
 
+/// A package of a JS/TS workspace (SPEC §7.2): a `package.json` with a
+/// `name`, in a directory listed by a `workspaces` field or a
+/// `pnpm-workspace.yaml`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct WorkspacePackage {
+    pub name: String,
+    /// Repository-relative directory of the `package.json`.
+    pub dir: String,
+    pub exports: Option<Value>,
+    /// The values of `ENTRY_FIELDS`, in that order.
+    pub entries: Vec<String>,
+}
+
 pub(crate) struct ModuleResolver {
-    pub ts: Option<TsConfig>,
+    /// tsconfig files by the directory they apply to, deepest first; a file
+    /// uses the nearest one above it (`""` applies to every file).
+    pub ts: Vec<(String, TsConfig)>,
+    /// Workspace packages, sorted by name.
+    pub workspaces: Vec<WorkspacePackage>,
     pub python_roots: Vec<String>,
     /// Sorted by path, longest first, so nested modules win.
     pub go_modules: Vec<GoModule>,
@@ -93,30 +122,47 @@ impl ModuleResolver {
         if spec.starts_with('/') {
             return None;
         }
-        let ts = self.ts.as_ref()?;
-        // `paths`: the pattern with the longest prefix wins, as in tsc.
-        let mut best: Option<(usize, &str, &Vec<String>)> = None;
-        for (pattern, targets) in &ts.paths {
-            if let Some(capture) = match_pattern(pattern, spec) {
-                let prefix = pattern.find('*').unwrap_or(pattern.len());
-                if best.is_none_or(|(p, _, _)| prefix > p) {
-                    best = Some((prefix, capture, targets));
-                }
-            }
+        if let Some(ts) = self.ts_for(from_file)
+            && let Some(file) = ts_config_file(ts, spec, exists)
+        {
+            return Some(ModuleRef::file(file));
         }
-        if let Some((_, capture, targets)) = best {
-            for target in targets {
-                let path = target.replacen('*', capture, 1);
-                if let Some(joined) = join(&ts.paths_base, &path)
-                    && let Some(file) = ts_file(&joined, exists)
-                {
-                    return Some(ModuleRef::file(file));
-                }
+        // Workspace packages are linked into `node_modules`, which tsc
+        // searches after `paths` and `baseUrl`.
+        let (package, subpath) = self.workspace_of(spec)?;
+        workspace_file(package, subpath, exists).map(ModuleRef::file)
+    }
+
+    /// The tsconfig that applies to `file`: the nearest one above it.
+    fn ts_for(&self, file: &str) -> Option<&TsConfig> {
+        self.ts
+            .iter()
+            .find(|(dir, _)| {
+                dir.is_empty()
+                    || file
+                        .strip_prefix(dir.as_str())
+                        .is_some_and(|rest| rest.starts_with('/'))
+            })
+            .map(|(_, config)| config)
+    }
+
+    /// The workspace package a bare specifier names, and the subpath inside
+    /// it (`""` for the package itself).
+    fn workspace_of<'s>(&self, spec: &'s str) -> Option<(&WorkspacePackage, &'s str)> {
+        self.workspaces.iter().find_map(|package| {
+            let rest = spec.strip_prefix(package.name.as_str())?;
+            if rest.is_empty() {
+                Some((package, ""))
+            } else {
+                rest.strip_prefix('/').map(|sub| (package, sub))
             }
-        }
-        let base = ts.base_url.as_deref()?;
-        let joined = join(base, spec)?;
-        ts_file(&joined, exists).map(ModuleRef::file)
+        })
+    }
+
+    /// True when a bare specifier names a workspace package (whether or
+    /// not the module exists).
+    pub(crate) fn is_workspace_import(&self, spec: &str) -> bool {
+        self.workspace_of(spec).is_some()
     }
 
     /// Resolves a Python module name (`pkg.mod`, `.mod`, `..`) imported in
@@ -259,6 +305,367 @@ fn go_replace(dir: &str, spec: &str) -> Option<GoModule> {
 
 fn unquote(s: &str) -> &str {
     s.trim_matches(|c| c == '"' || c == '`')
+}
+
+/// `paths`, then `baseUrl`, of one tsconfig.
+fn ts_config_file(ts: &TsConfig, spec: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    // `paths`: the pattern with the longest prefix wins, as in tsc.
+    let mut best: Option<(usize, &str, &Vec<String>)> = None;
+    for (pattern, targets) in &ts.paths {
+        if let Some(capture) = match_pattern(pattern, spec) {
+            let prefix = pattern.find('*').unwrap_or(pattern.len());
+            if best.is_none_or(|(p, _, _)| prefix > p) {
+                best = Some((prefix, capture, targets));
+            }
+        }
+    }
+    if let Some((_, capture, targets)) = best {
+        for target in targets {
+            let path = target.replacen('*', capture, 1);
+            if let Some(joined) = join(&ts.paths_base, &path)
+                && let Some(file) = ts_file(&joined, exists)
+            {
+                return Some(file);
+            }
+        }
+    }
+    let base = ts.base_url.as_deref()?;
+    ts_file(&join(base, spec)?, exists)
+}
+
+/// The source file of `subpath` (`""` for the main entry) in a workspace
+/// package: through `exports`, then the entry fields, then the path itself.
+/// Build outputs map back to their sources (`package_file`).
+fn workspace_file(
+    package: &WorkspacePackage,
+    subpath: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let dir = package.dir.as_str();
+    let key = if subpath.is_empty() {
+        ".".to_string()
+    } else {
+        format!("./{subpath}")
+    };
+    if let Some(exports) = &package.exports {
+        for target in export_targets(exports, &key) {
+            if let Some(file) = package_file(dir, &target, exists) {
+                return Some(file);
+            }
+        }
+    }
+    if subpath.is_empty() {
+        package
+            .entries
+            .iter()
+            .find_map(|entry| package_file(dir, entry, exists))
+            .or_else(|| package_file(dir, "src/index", exists))
+            .or_else(|| package_file(dir, "index", exists))
+    } else {
+        package_file(dir, subpath, exists)
+            .or_else(|| package_file(dir, &format!("src/{subpath}"), exists))
+    }
+}
+
+/// The targets `exports` gives for a subpath key (`.`, `./utils`): an exact
+/// key, else the `*` pattern with the longest prefix. Every string in the
+/// conditions is a candidate, in document order; `null` targets are none.
+fn export_targets(exports: &Value, key: &str) -> Vec<String> {
+    let map = match exports {
+        Value::Object(map) if map.keys().any(|k| k.starts_with('.')) => map,
+        // A string, an array or a conditions object: the main entry only.
+        other => {
+            let mut out = Vec::new();
+            if key == "." {
+                collect_targets(other, None, &mut out);
+            }
+            return out;
+        }
+    };
+    let mut out = Vec::new();
+    if let Some(value) = map.get(key) {
+        collect_targets(value, None, &mut out);
+        return out;
+    }
+    let mut best: Option<(usize, &str, &Value)> = None;
+    for (pattern, value) in map {
+        if let Some(capture) = match_pattern(pattern, key) {
+            let prefix = pattern.find('*').unwrap_or(pattern.len());
+            if pattern.contains('*') && best.is_none_or(|(p, _, _)| prefix > p) {
+                best = Some((prefix, capture, value));
+            }
+        }
+    }
+    if let Some((_, capture, value)) = best {
+        collect_targets(value, Some(capture), &mut out);
+    }
+    out
+}
+
+fn collect_targets(value: &Value, capture: Option<&str>, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(match capture {
+            Some(c) => s.replace('*', c),
+            None => s.clone(),
+        }),
+        Value::Array(items) => items.iter().for_each(|v| collect_targets(v, capture, out)),
+        Value::Object(map) => map.values().for_each(|v| collect_targets(v, capture, out)),
+        _ => {}
+    }
+}
+
+/// The source file behind a path written in a `package.json` of `dir`, such
+/// as `./dist/index.js` or `./dist/types/index.d.ts`: the path itself, the
+/// path without its extension, or the matching file in `src/` for a build
+/// output directory.
+pub(crate) fn package_file(
+    dir: &str,
+    entry: &str,
+    exists: &dyn Fn(&str) -> bool,
+) -> Option<String> {
+    let path = join(dir, entry)?;
+    let stem = |p: &str| {
+        for declaration in [".d.ts", ".d.mts", ".d.cts"] {
+            if let Some(s) = p.strip_suffix(declaration) {
+                return s.to_string();
+            }
+        }
+        p.rsplit_once('.')
+            .filter(|(_, ext)| !ext.contains('/'))
+            .map_or(p.to_string(), |(s, _)| s.to_string())
+    };
+    if let Some(file) = ts_file(&path, exists).or_else(|| ts_file(&stem(&path), exists)) {
+        return Some(file);
+    }
+    let relative = path
+        .strip_prefix(dir)
+        .unwrap_or(&path)
+        .trim_start_matches('/');
+    BUILD_DIRS.iter().find_map(|build| {
+        let rest = relative.strip_prefix(build)?;
+        let rest = FORMAT_DIRS
+            .iter()
+            .find_map(|f| rest.strip_prefix(f))
+            .unwrap_or(rest);
+        SOURCE_DIRS.iter().find_map(|source_dir| {
+            let source = join(dir, &format!("{source_dir}{rest}"))?;
+            ts_file(&stem(&source), exists)
+        })
+    })
+}
+
+/// Every tsconfig of the project files, keyed by its directory, deepest
+/// first. `explicit` (the `[typescript] tsconfig` option) replaces them all
+/// and applies to every file. In a directory with both, `tsconfig.json`
+/// wins over `jsconfig.json`.
+pub(crate) fn load_tsconfigs(
+    files: &BTreeMap<String, String>,
+    explicit: Option<&str>,
+    warnings: &mut Vec<String>,
+) -> Vec<(String, TsConfig)> {
+    if let Some(path) = explicit {
+        return load_tsconfig(files, path, warnings)
+            .map(|config| (String::new(), config))
+            .into_iter()
+            .collect();
+    }
+    let mut dirs: Vec<&str> = files
+        .keys()
+        .filter_map(|path| {
+            ["tsconfig.json", "jsconfig.json"].iter().find_map(|name| {
+                if path == name {
+                    Some("")
+                } else {
+                    path.strip_suffix(name)?.strip_suffix('/')
+                }
+            })
+        })
+        .collect();
+    dirs.sort();
+    dirs.dedup();
+    let mut configs: Vec<(String, TsConfig)> = dirs
+        .into_iter()
+        .filter_map(|dir| {
+            let path = |name: &str| {
+                if dir.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir}/{name}")
+                }
+            };
+            load_tsconfig(files, &path("tsconfig.json"), warnings)
+                .or_else(|| load_tsconfig(files, &path("jsconfig.json"), warnings))
+                .map(|config| (dir.to_string(), config))
+        })
+        .collect();
+    configs.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
+    configs
+}
+
+/// The packages of the JS/TS workspaces declared by the project files: the
+/// `workspaces` field of a `package.json` (an array, or an object with a
+/// `packages` array) and the `packages` list of a `pnpm-workspace.yaml`.
+/// Patterns are globs relative to the declaring file's directory; a leading
+/// `!` excludes. A package is a `package.json` with a `name` in a matching
+/// directory; when two share a name, the first path wins, with a warning.
+pub(crate) fn load_workspaces(
+    files: &BTreeMap<String, String>,
+    warnings: &mut Vec<String>,
+) -> Vec<WorkspacePackage> {
+    let is_named = |path: &str, name: &str| {
+        path == name || path.strip_suffix(name).is_some_and(|p| p.ends_with('/'))
+    };
+    let mut manifests: BTreeMap<&str, Value> = BTreeMap::new();
+    for (path, text) in files {
+        if is_named(path, "package.json")
+            && let Ok(value) = serde_json::from_str::<Value>(text)
+        {
+            manifests.insert(path.as_str(), value);
+        }
+    }
+    // (directory of the declaring file, patterns)
+    let mut roots: Vec<(&str, Vec<String>)> = Vec::new();
+    for (path, manifest) in &manifests {
+        let declared = match manifest.get("workspaces") {
+            Some(Value::Object(map)) => map.get("packages"),
+            other => other,
+        };
+        if let Some(Value::Array(items)) = declared {
+            let patterns = items
+                .iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect();
+            roots.push((dirname(path), patterns));
+        }
+    }
+    for (path, text) in files {
+        if is_named(path, "pnpm-workspace.yaml") {
+            roots.push((dirname(path), pnpm_packages(text)));
+        }
+    }
+
+    let mut packages: Vec<WorkspacePackage> = Vec::new();
+    for (root, patterns) in roots {
+        let Some((include, exclude)) = workspace_globs(&patterns, warnings) else {
+            continue;
+        };
+        for (path, manifest) in &manifests {
+            let dir = dirname(path);
+            let relative = if root.is_empty() {
+                path
+            } else {
+                match path.strip_prefix(root).and_then(|d| d.strip_prefix('/')) {
+                    Some(d) => d,
+                    None => continue,
+                }
+            };
+            if dir == root || !include.is_match(relative) || exclude.is_match(relative) {
+                continue;
+            }
+            let Some(name) = manifest.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            if let Some(other) = packages.iter().find(|p| p.name == name) {
+                if other.dir != dir {
+                    warnings.push(format!(
+                        "workspace package `{name}` is declared in `{}` and `{dir}`; using the first",
+                        other.dir
+                    ));
+                }
+                continue;
+            }
+            let entries = ENTRY_FIELDS
+                .iter()
+                .filter_map(|field| manifest.get(*field).and_then(Value::as_str))
+                .map(String::from)
+                .collect();
+            packages.push(WorkspacePackage {
+                name: name.to_string(),
+                dir: dir.to_string(),
+                exports: manifest.get("exports").cloned(),
+                entries,
+            });
+        }
+    }
+    packages.sort_by(|a, b| a.name.cmp(&b.name));
+    packages
+}
+
+/// Include and exclude sets for workspace patterns, matched against the
+/// path of a `package.json` relative to the workspace root: as in npm and
+/// pnpm, a pattern `p` stands for `p/package.json`, so `!**/test/**` also
+/// excludes a package directly in a `test` directory. A bad pattern becomes
+/// a warning and is skipped.
+fn workspace_globs(patterns: &[String], warnings: &mut Vec<String>) -> Option<(GlobSet, GlobSet)> {
+    let mut include = GlobSetBuilder::new();
+    let mut exclude = GlobSetBuilder::new();
+    let mut any = false;
+    for raw in patterns {
+        let (negated, pattern) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw.as_str()),
+        };
+        let pattern = pattern.trim_start_matches("./").trim_end_matches('/');
+        let manifest = if pattern.is_empty() || pattern == "." {
+            "package.json".to_string()
+        } else {
+            format!("{pattern}/package.json")
+        };
+        match GlobBuilder::new(&manifest).literal_separator(true).build() {
+            Ok(glob) if negated => {
+                exclude.add(glob);
+            }
+            Ok(glob) => {
+                include.add(glob);
+                any = true;
+            }
+            Err(e) => warnings.push(format!("bad workspace pattern `{raw}`: {e}")),
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some((include.build().ok()?, exclude.build().ok()?))
+}
+
+/// The `packages` list of a `pnpm-workspace.yaml`: a block list
+/// (`- 'packages/*'`) or a flow list (`['packages/*']`). Only this key is
+/// read, so no YAML parser is needed.
+fn pnpm_packages(text: &str) -> Vec<String> {
+    let unquote = |s: &str| s.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
+    let mut out = Vec::new();
+    let mut in_list = false;
+    for line in text.lines() {
+        let content = match line.find(" #") {
+            Some(i) => &line[..i],
+            None if line.trim_start().starts_with('#') => "",
+            None => line,
+        };
+        if content.trim().is_empty() {
+            continue;
+        }
+        let top_level = !content.starts_with([' ', '\t']);
+        if in_list {
+            if let Some(item) = content.trim().strip_prefix('-') {
+                out.push(unquote(item));
+                continue;
+            }
+            if top_level {
+                in_list = false;
+            }
+        }
+        if top_level && let Some(rest) = content.strip_prefix("packages:") {
+            let rest = rest.trim();
+            if let Some(flow) = rest.strip_prefix('[') {
+                let flow = flow.trim_end().trim_end_matches(']');
+                out.extend(flow.split(',').map(unquote).filter(|s| !s.is_empty()));
+            } else {
+                in_list = true;
+            }
+        }
+    }
+    out.retain(|s| !s.is_empty());
+    out
 }
 
 /// A Python submodule `name` of a package directory.
@@ -573,7 +980,8 @@ replace (
         assert_eq!(warnings, ["`broken/go.mod` has no module path"]);
 
         let resolver = ModuleResolver {
-            ts: None,
+            ts: vec![],
+            workspaces: vec![],
             python_roots: Vec::new(),
             go_modules: modules,
         };
@@ -622,7 +1030,8 @@ replace (
         ];
         let exists = exists_in(&files);
         let r = ModuleResolver {
-            ts: None,
+            ts: vec![],
+            workspaces: vec![],
             python_roots: vec![],
             go_modules: vec![],
         };
@@ -659,7 +1068,8 @@ replace (
         assert!(warnings.is_empty(), "{warnings:?}");
         assert_eq!(ts.base_url.as_deref(), Some("src"));
         let r = ModuleResolver {
-            ts: Some(ts),
+            ts: vec![(String::new(), ts)],
+            workspaces: vec![],
             python_roots: vec![],
             go_modules: vec![],
         };
@@ -675,6 +1085,256 @@ replace (
         assert_eq!(resolve("react"), None);
     }
 
+    fn project(files: &[(&str, &str)]) -> BTreeMap<String, String> {
+        files
+            .iter()
+            .map(|(p, t)| (p.to_string(), t.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn npm_workspaces() {
+        let files = project(&[
+            (
+                "package.json",
+                r#"{ "name": "root", "workspaces": ["packages/*", "tools/**", "!tools/old", "!**/fixtures/**"] }"#,
+            ),
+            ("packages/core/package.json", r#"{ "name": "@acme/core" }"#),
+            ("packages/nameless/package.json", r#"{ "private": true }"#),
+            ("packages/a/b/package.json", r#"{ "name": "too-deep" }"#),
+            (
+                "tools/lint/rules/package.json",
+                r#"{ "name": "lint-rules" }"#,
+            ),
+            ("tools/old/package.json", r#"{ "name": "old" }"#),
+            (
+                "tools/lint/fixtures/package.json",
+                r#"{ "name": "lint-fixture" }"#,
+            ),
+            (
+                "tools/lint/fixtures/a/package.json",
+                r#"{ "name": "lint-fixture-a" }"#,
+            ),
+            ("examples/demo/package.json", r#"{ "name": "demo" }"#),
+            // The object form, in a nested workspace root, and a duplicate.
+            (
+                "site/package.json",
+                r#"{ "workspaces": { "packages": ["./plugins/*/"] } }"#,
+            ),
+            ("site/plugins/seo/package.json", r#"{ "name": "seo" }"#),
+            (
+                "site/plugins/copy/package.json",
+                r#"{ "name": "@acme/core" }"#,
+            ),
+        ]);
+        let mut warnings = Vec::new();
+        let packages = load_workspaces(&files, &mut warnings);
+        let listed: Vec<(&str, &str)> = packages
+            .iter()
+            .map(|p| (p.name.as_str(), p.dir.as_str()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("@acme/core", "packages/core"),
+                ("lint-rules", "tools/lint/rules"),
+                ("seo", "site/plugins/seo"),
+            ]
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`@acme/core`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn pnpm_workspace_lists() {
+        let block = "# comment\npackages:\n  - 'packages/*'\n  - \"apps/*\" # apps\n- '!**/test/**'\n\ncatalog:\n  - not-a-package\n";
+        assert_eq!(
+            pnpm_packages(block),
+            ["packages/*", "apps/*", "!**/test/**"]
+        );
+        assert_eq!(pnpm_packages("packages: ['a/*', \"b\"]\n"), ["a/*", "b"]);
+        assert!(pnpm_packages("catalog:\n  x: 1\n").is_empty());
+    }
+
+    #[test]
+    fn workspace_package_entries() {
+        let files = project(&[
+            ("pnpm-workspace.yaml", "packages:\n  - 'packages/*'\n"),
+            (
+                "packages/core/package.json",
+                r#"{
+                    "name": "@acme/core",
+                    "exports": {
+                        ".": { "types": "./dist/types/index.d.ts", "import": "./dist/esm/index.js" },
+                        "./money": "./dist/money.js",
+                        "./internal/*": null,
+                        "./*": { "import": "./dist/*.js" }
+                    }
+                }"#,
+            ),
+            (
+                "packages/ui/package.json",
+                r#"{ "name": "@acme/ui", "main": "./lib/index.js", "types": "./lib/index.d.ts" }"#,
+            ),
+            ("packages/plain/package.json", r#"{ "name": "plain" }"#),
+            (
+                "packages/direct/package.json",
+                r#"{ "name": "direct", "exports": "./main.ts" }"#,
+            ),
+        ]);
+        let mut warnings = Vec::new();
+        let r = ModuleResolver {
+            ts: vec![],
+            workspaces: load_workspaces(&files, &mut warnings),
+            python_roots: vec![],
+            go_modules: vec![],
+        };
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let sources = [
+            "packages/core/src/index.ts",
+            "packages/core/src/money.ts",
+            "packages/core/src/format/date.ts",
+            "packages/core/src/internal/secret.ts",
+            "packages/ui/src/index.tsx",
+            "packages/ui/src/button.tsx",
+            "packages/plain/index.js",
+            "packages/direct/main.ts",
+        ];
+        let exists = exists_in(&sources);
+        let resolve = |spec| {
+            r.resolve_ts("apps/web/page.ts", spec, &exists)
+                .and_then(|m| m.file)
+        };
+        assert_eq!(
+            resolve("@acme/core").as_deref(),
+            Some("packages/core/src/index.ts")
+        );
+        assert_eq!(
+            resolve("@acme/core/money").as_deref(),
+            Some("packages/core/src/money.ts")
+        );
+        assert_eq!(
+            resolve("@acme/core/format/date").as_deref(),
+            Some("packages/core/src/format/date.ts")
+        );
+        // `null` hides the subpath; the source layout still finds it.
+        assert_eq!(
+            resolve("@acme/core/internal/secret").as_deref(),
+            Some("packages/core/src/internal/secret.ts")
+        );
+        assert_eq!(
+            resolve("@acme/ui").as_deref(),
+            Some("packages/ui/src/index.tsx")
+        );
+        assert_eq!(
+            resolve("@acme/ui/button").as_deref(),
+            Some("packages/ui/src/button.tsx")
+        );
+        assert_eq!(resolve("plain").as_deref(), Some("packages/plain/index.js"));
+        assert_eq!(
+            resolve("direct").as_deref(),
+            Some("packages/direct/main.ts")
+        );
+        // A name prefix is not a package: `@acme/core-extra` is external.
+        assert_eq!(resolve("@acme/core-extra"), None);
+        assert!(!r.is_workspace_import("@acme/core-extra"));
+        assert!(r.is_workspace_import("@acme/core/missing"));
+        assert_eq!(resolve("@acme/core/missing"), None);
+        assert_eq!(resolve("react"), None);
+    }
+
+    #[test]
+    fn nearest_tsconfig_wins() {
+        let files = project(&[
+            (
+                "tsconfig.json",
+                r#"{ "compilerOptions": { "paths": { "@/*": ["./shared/*"], "@acme/ui": ["./packages/ui/src/index.ts"] } } }"#,
+            ),
+            (
+                "apps/web/tsconfig.json",
+                r#"{ "compilerOptions": { "baseUrl": ".", "paths": { "@/*": ["./src/*"] } } }"#,
+            ),
+            (
+                "apps/docs/jsconfig.json",
+                r#"{ "compilerOptions": { "baseUrl": "./lib" } }"#,
+            ),
+            ("pnpm-workspace.yaml", "packages: ['packages/*']\n"),
+            (
+                "packages/ui/package.json",
+                r#"{ "name": "@acme/ui", "main": "./dist/index.js" }"#,
+            ),
+        ]);
+        let mut warnings = Vec::new();
+        let ts = load_tsconfigs(&files, None, &mut warnings);
+        let dirs: Vec<&str> = ts.iter().map(|(d, _)| d.as_str()).collect();
+        assert_eq!(dirs, ["apps/docs", "apps/web", ""]);
+        let r = ModuleResolver {
+            ts,
+            workspaces: load_workspaces(&files, &mut warnings),
+            python_roots: vec![],
+            go_modules: vec![],
+        };
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let sources = [
+            "shared/util.ts",
+            "apps/web/src/util.ts",
+            "apps/docs/lib/nav.js",
+            "packages/ui/src/index.ts",
+        ];
+        let exists = exists_in(&sources);
+        let resolve = |from, spec| r.resolve_ts(from, spec, &exists).and_then(|m| m.file);
+        assert_eq!(
+            resolve("apps/web/src/page.ts", "@/util").as_deref(),
+            Some("apps/web/src/util.ts")
+        );
+        assert_eq!(
+            resolve("apps/webby/page.ts", "@/util").as_deref(),
+            Some("shared/util.ts")
+        );
+        assert_eq!(
+            resolve("src/x.ts", "@/util").as_deref(),
+            Some("shared/util.ts")
+        );
+        assert_eq!(
+            resolve("apps/docs/page.js", "nav").as_deref(),
+            Some("apps/docs/lib/nav.js")
+        );
+        // `apps/web` has no `paths` for `@acme/ui`: the workspace package.
+        assert_eq!(
+            resolve("apps/web/src/page.ts", "@acme/ui").as_deref(),
+            Some("packages/ui/src/index.ts")
+        );
+        // An explicit tsconfig applies to every file.
+        let only = load_tsconfigs(&files, Some("tsconfig.json"), &mut warnings);
+        assert_eq!(only.len(), 1);
+        assert_eq!(only[0].0, "");
+    }
+
+    #[test]
+    fn package_file_maps_declarations_to_sources() {
+        let sources = ["pkg/src/index.ts", "pkg/src/cli.ts"];
+        let exists = exists_in(&sources);
+        for entry in [
+            "./dist/index.d.ts",
+            "./dist/types/index.d.mts",
+            "./lib/esm/index.js",
+            "./src/index.ts",
+            "src/index",
+        ] {
+            assert_eq!(
+                package_file("pkg", entry, &exists).as_deref(),
+                Some("pkg/src/index.ts"),
+                "{entry}"
+            );
+        }
+        assert_eq!(
+            package_file("pkg", "./build/cli.cjs", &exists).as_deref(),
+            Some("pkg/src/cli.ts")
+        );
+        assert_eq!(package_file("pkg", "./dist/missing.js", &exists), None);
+        assert_eq!(package_file("pkg", "../../outside.js", &exists), None);
+    }
+
     #[test]
     fn python_modules() {
         let files = [
@@ -686,7 +1346,8 @@ replace (
         let exists = exists_in(&files);
         let has_dir = |d: &str| files.iter().any(|f| f.starts_with(&format!("{d}/")));
         let r = ModuleResolver {
-            ts: None,
+            ts: vec![],
+            workspaces: vec![],
             python_roots: vec![String::new(), "src".to_string()],
             go_modules: vec![],
         };

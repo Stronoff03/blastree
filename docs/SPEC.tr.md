@@ -543,7 +543,7 @@ pub enum RiskTermKind {
 pub struct GraphInput<'a> {
     pub head: &'a [&'a ParsedFile],      // head ağacındaki tüm desteklenen kaynak dosyalar
     pub base: &'a [&'a ParsedFile],      // PR'ın değiştirdiği/sildiği dosyaların base sürümleri
-    pub project_files: &'a BTreeMap<String, String>, // package.json, tsconfig.json, jsconfig.json, go.mod (head)
+    pub project_files: &'a BTreeMap<String, String>, // package.json, pnpm-workspace.yaml, tsconfig.json, jsconfig.json, go.mod (head)
 }
 
 pub struct GraphOptions {
@@ -552,7 +552,7 @@ pub struct GraphOptions {
     pub stoplist_extra: Vec<String>,
     pub test_patterns: Option<Vec<String>>,   // None: §7.6 varsayılanları
     pub entry_points: EntryPointConfig,       // files / decorators / call_patterns
-    pub tsconfig: Option<String>,             // None: tsconfig.json, yoksa jsconfig.json
+    pub tsconfig: Option<String>,             // None: her dosyanın üstündeki en yakın tsconfig.json (yoksa jsconfig.json)
     pub python_source_roots: Option<Vec<String>>, // None: kök + (varsa) src
 }
 
@@ -921,7 +921,7 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 
 ### 7.1. İndeksleme
 
-- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz. `package.json`, `tsconfig.json`, `jsconfig.json` ve `go.mod` dosyaları da metin olarak `project_files` içinde gelir.
+- `blastree-git`, head ağacındaki desteklenen ve hariç tutulmayan tüm dosyaların içeriklerini bellek içi verir (`Vec<(path, contents)>`); `blastree-graph` fs'e dokunmaz. `package.json`, `pnpm-workspace.yaml`, `tsconfig.json`, `jsconfig.json` ve `go.mod` dosyaları da metin olarak `project_files` içinde gelir.
 - Dosyalar `blastree-graph`'a parse edilmiş (`ParsedFile`) olarak gelir; değişmemiş dosyalar bir kez parse edilir, değişen dosyalar için diff aşamasında üretilen head ayrıştırması yeniden kullanılır. Referans çözümleme dosya başına `rayon` ile paralel yapılır (`parallel` özelliği); sonuçlar dosya yolu sırasıyla birleştirilir.
 
 **Graf:** Kendi sıkıştırılmış komşuluk listesi (düğüm indeksleri, `BTreeMap` ile tekilleştirilmiş kenarlar, her düğümün çağırıcıları anahtar sırasıyla). `petgraph` gerekmez: graf yalnızca gelen kenarlarda BFS için kullanılır ve deterministik sıra elle korunur. `A → B` kenarı "A, B'ye bağımlıdır (çağırır, örnekler, render eder, kalıtır, değer veya tip olarak kullanır)" demektir.
@@ -938,7 +938,7 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 
 **TypeScript / JavaScript**
 1. Göreli belirteçler (`./`, `../`): sırasıyla tam yol; `.ts .tsx .d.ts .js .jsx .mjs .cjs .mts .cts` uzantıları; `/index.(ts|tsx|js|jsx)`. Belirteç `.js/.mjs/.cjs/.jsx` ile bitiyorsa TS karşılığı (`.ts/.mts/.cts/.tsx`) da denenir (ESM TypeScript kalıbı).
-2. Göreli olmayan belirteçler: `tsconfig.json`/`jsconfig.json` içindeki `compilerOptions.baseUrl` ve `paths` (JSONC: yorum ve trailing comma toleranslı; repo içi `extends` zinciri izlenir). Çözülemezse harici paket kabul edilir (kenar yok).
+2. Göreli olmayan belirteçler: import eden dosyanın üstündeki en yakın `tsconfig.json`/`jsconfig.json` içindeki `compilerOptions.paths`, ardından `baseUrl` (JSONC: yorum ve trailing comma toleranslı; repo içi `extends` zinciri izlenir). Ardından reponun workspace paketleri (monorepo'lar): `@acme/core` ve `@acme/core/money`, `@acme/core` adlı workspace paketinin kaynak dosyalarına çözülür. Bunların hepsi başarısız olursa belirteç harici paket kabul edilir (kenar yok).
 3. Barrel re-export'ları (`export * from`, `export { x } from`) en fazla 5 seviye izlenir.
 4. CommonJS `require("./x")` en iyi çabayla `Namespace` import olarak ele alınır.
 
@@ -957,10 +957,13 @@ Bu yöntemle, 100 satırı yeniden formatlanmış ama tek koşulu değişmiş bi
 
 **Uygulama ayrıntıları**
 - `paths` desenleri en fazla bir `*` içerir; birden çok desen uyarsa tsc gibi en uzun önekli desen kazanır. Hedefler `baseUrl`'e, `baseUrl` yoksa `paths`'i tanımlayan tsconfig'in dizinine göredir. `extends` yalnızca repo içi göreli yollar için izlenir (en fazla 10 seviye; dizi biçiminde son eleman en yakın temeldir); `@tsconfig/node18` gibi paket temelleri yok sayılır. Ayrıştırılamayan bir tsconfig uyarıya dönüşür.
+- tsconfig kapsamı: bir tsconfig kendi dizininin altındaki dosyalara uygulanır ve en yakını kazanır; çünkü bir monorepo'nun her paketinin kendi tsconfig'i vardır. İkisinin de bulunduğu bir dizinde `tsconfig.json`, `jsconfig.json`'a üstün gelir. `[typescript] tsconfig` (§9) bunun yerine her dosyaya uygulanan tek bir yapılandırma belirtir.
+- Workspace'ler: bir `package.json`'ın `workspaces` alanı (bir dizi veya `packages` dizisi olan bir nesne) ve bir `pnpm-workspace.yaml`'ın `packages` listesi, bildiren dosyaya göreli glob'lar olarak onları tanımlar (`*` `/`'yi geçmez; baştaki `!` hariç tutar). npm ve pnpm'deki gibi bir `p` deseni `p/package.json` olarak eşleştirilir; böylece `!**/test/**` doğrudan bir `test` dizinindeki paketi de hariç tutar. Eşleşen bir dizindeki, bildiren dosya dışındaki, `name` alanı olan her `package.json` bir workspace paketidir; iki paket aynı adı taşırsa ilk yol kazanır ve uyarı verilir.
+- Workspace paket dosyaları: bir alt yol (paketin kendisi için `.`, `./money`) `exports` içinde aranır (tam anahtar, yoksa en uzun önekli `*` deseni; koşullar altındaki her hedef string bir adaydır, `null` aday vermez). Eşleşme yoksa ana giriş sırasıyla `source`, `module`, `main`, `types` ve `typings` alanlarını, ardından `src/index` ve `index`'i dener; diğer bir alt yol önce yolun kendisini, sonra `src/` altındaki aynı yolu dener. Derleme dizinindeki bir hedef, paket girişlerinde olduğu gibi (§7.6) kaynağına eşlenir: `./dist/esm/index.js` ve `./dist/types/index.d.ts` → `src/index.ts`.
 - Python: `import a.b` yerel olarak `a`'yı bağlar; `a.b.f()` çağrısı `a` paketinden `b` alt modülüne iner. `__init__.py`'si olmayan dizinler isim alanı paketi (namespace package) sayılır. Bir modülde ad aranırken sıra: alt modül, modül seviyesi tanım, o modüldeki import bağlaması (dolaylı adım), `from m import *` modülleri (dolaylı adım).
 - Go: takma adı yoksa bir import, yolun son elemanının adını bağlar; ana sürüm elemanı atlanır (`gopkg.in/yaml.v3` → `yaml`, `github.com/a/b/v2` → `b`). `_` import'ları ad bağlamaz. `module` satırı olmayan bir `go.mod` uyarıya dönüşür. Bir `go.mod`'un bildirdiği modül, aynı yolun `replace`'ine üstün gelir.
 - Barrel, Python import zinciri ve kalıtım dahil her dolaylı adım en fazla 5 seviye izlenir.
-- Hiçbir dosyaya çözülemeyen **göreli** import'lar `unresolved_imports` olarak sayılır; göreli olmayanlar harici paket kabul edilir ve sayılmaz. Go'da repodaki modüllerden birinin içindeki bir import yolu göreli sayılır.
+- Hiçbir dosyaya çözülemeyen **göreli** import'lar `unresolved_imports` olarak sayılır; göreli olmayanlar harici paket kabul edilir ve sayılmaz. Go'da repodaki modüllerden birinin içindeki bir import yolu, TS/JS'de ise bir workspace paketinin import'u göreli sayılır.
 
 ### 7.3. Kenar Çözümleme ve Güven Seviyeleri
 
@@ -1051,7 +1054,7 @@ Graf head ağacından kurulur; ancak silinen, yeniden adlandırılan veya başka
 | `Configured` | `.blastree.toml` → `[entry_points] files / decorators / call_patterns`. |
 
 **Uygulama ayrıntıları**
-- `package.json` (kökte veya alt dizinlerde): `bin` dosyalarının `<module>`'ü `Main`; `main`/`module`/`exports` (iç içe koşullu export nesneleri dahil tüm metin değerleri) dosyalarının export'ları `PublicPackageExport`. Derleme çıktısı yolları kaynağa çevrilir: önce yolun kendisi ve uzantısız hali TS sırasıyla denenir, sonra `dist/`, `distribution/`, `lib/`, `build/` veya `out/` öneki (ve hemen ardından gelen bir `esm/`, `cjs/`, `mjs/` ya da `types/` klasörü) `src/` veya `source/` ile değiştirilir (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`). Giriş dosyaları, onların `export *` ile ulaştığı dosyalar ve tüm `PublicPackageExport` sembolleri §6.7'deki paket API'sini oluşturur. Giriş dosyasının re-export'ları izlenir: `export * from` ile açılan hedef dosyanın export'ları ve `export { x } from` ile açılan semboller de `PublicPackageExport` olur.
+- `package.json` (kökte veya alt dizinlerde): `bin` dosyalarının `<module>`'ü `Main`; `main`/`module`/`exports` (iç içe koşullu export nesneleri dahil tüm metin değerleri) dosyalarının export'ları `PublicPackageExport`. Derleme çıktısı yolları kaynağa çevrilir: önce yolun kendisi ve uzantısız hali TS sırasıyla denenir, sonra `dist/`, `distribution/`, `lib/`, `build/` veya `out/` öneki (ve hemen ardından gelen bir `esm/`, `cjs/`, `mjs/` ya da `types/` klasörü) `src/` veya `source/` ile değiştirilir (`dist/index.js` → `src/index.ts`, `distribution/index.js` → `source/index.ts`); bir bildirim dosyası uzantısının tamamını kaybeder (`dist/index.d.ts` → `src/index.ts`). Giriş dosyaları, onların `export *` ile ulaştığı dosyalar ve tüm `PublicPackageExport` sembolleri §6.7'deki paket API'sini oluşturur. Giriş dosyasının re-export'ları izlenir: `export * from` ile açılan hedef dosyanın export'ları ve `export { x } from` ile açılan semboller de `PublicPackageExport` olur.
 - Go: bir modülün kök dizinindeki test dışı dosyaların export edilmiş üst düzey adları `PublicPackageExport` olur.
 - Python üst düzey paketi, bir kaynak kökünün hemen altındaki `__init__.py`'dir. Onun üst düzey export'ları ve `_` ile başlamayan import bağlamalarının çözüldüğü semboller `PublicPackageExport` olur (`from .pricing import total` → `pricing.total`).
 - `[entry_points] files` glob'una uyan dosyanın `<module>`'ü ve export'ları; `decorators` (ör. `app.route`) ile süslenen tanım; `call_patterns` (ör. `app.get`) çağrısına son argüman olarak geçen handler (ad ise çözülür, satır içi fonksiyonsa çağrıyı içeren sembol) `Configured` olur.
@@ -1420,6 +1423,7 @@ Repo genelinde zorunlu CI kuralları (Linux + Windows): `cargo fmt --all --check
    - Go (Faz 7b): 7 projeden (chi, cobra, gin, zap, echo, testify, logrus) 15 sıradan PR ve 4 kasıtlı kırıcı PR. Sıradan PR'lar hiç `BreakingApi` bulgusu vermez; `internal/` altında silinen export edilmiş bir fonksiyonu paket API kuralı düşürür. 4 kırıcı PR 11 bulgu verir, hepsi doğru. Setin tamamı artık 15 projeden 35 PR'dır ve yanlış pozitif oranı %0'dır.
    - TS tip referansı kenarları (Faz 8): yeniden çalıştırma aynı bulguları verir. Tek bir risk puanı değişir: zustand `943af08` 41'den 49'a çıkar, çünkü `devtools` ve modülü artık değişen `StoreApiWithDevtools` tipini kullanır.
    - Python ve Go tip referansı kenarları (Faz 9): yeniden çalıştırma aynı bulguları verir. Tek bir risk puanı değişir: logrus `897f3dd` 25'ten 21'e iner, çünkü `logrus_test.go` içindeki bir test yeniden adlandırılan `FieldLogger`'ı parametre tipi olarak alır; böylece tohum artık bir testle kapsanır (§7.7).
+   - Monorepo denetimi (Faz 10, setin parçası değil): TanStack Query'nin beş commit'i (27 kütüphane paketi ile örnek ve entegrasyonlardan oluşan bir pnpm workspace'i), workspace çözümlemesiyle ve onsuz aynı bulguları verir ve yeni bir çözülemeyen import çıkmaz. Etki alanı artık paketler arasında geçer: `query-core` içindeki `hydrate` değişikliği 3 yerine 296 kesin kullanıcıya, React, Preact, Vue, Solid ve Lit paketlerine ve örneklere ulaşır.
 7. **Performans benchmark'ı (`criterion`):** 100 ve 500 dosyalık sentetik repolar; hedef §11.2.
    - `crates/blastree-engine/benches/analyze.rs` (`cargo bench -p blastree-engine`) repoları bellekte üretir: ¾ TypeScript, ¼ Python; her dosya önceki üç modülden import eder, sekiz fonksiyon ve bir sınıf içerir. Dosyaların %5'i değişir (bir operatör ve eklenen bir deyim). git hariç `blastree analyze` akışının tamamı çalışır: değişmeyen dosyaların parse'ı, ardından parse, diff, çağrı grafiği, etki alanı ve risk.
    - İlk ölçüm (Intel i7-11800H, Windows): 500 dosya 16 iş parçacığıyla 130 ms, 4 iş parçacığıyla 0,31 sn (`RAYON_NUM_THREADS=4`, runner'ın 4 vCPU'suna yakın); 100 dosya 31 ms / 56 ms.
@@ -1488,6 +1492,11 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - **Kabul kriteri:** Doğrudan, nitelikli (`models.Order`) ve iç içe kullanımlar (`list[Order]`, `map[string]Order`) kenar üretir, Python ileri referansları da öyle; gerçek bir tipi gölgeleyen PEP 695 ve Go tip parametreleri, Go jenerik alıcıları dahil, kenar üretmez; head'de hâlâ kullanılan silinmiş bir tip her kullanımda sarkan referans verir; regresyon seti %0 yanlış pozitifi korur.
 - **Durum:** Tamam. Testler: `extraction.rs` içindeki `python_type_references` ve `go_type_references`, ve `py_type_refs` ile `go_type_refs` graph senaryoları (alan kaybeden bir sınıf veya struct, 1. ve 2. adımda kullanıcılar, bir test dosyası, nitelikli bir kullanım, bir ileri referans veya aynı paketteki bir metot, hâlâ kullanılan silinmiş bir tip ve gölgeleyen tip parametreleri). Regresyon seti aynı bulguları verir; yalnızca bir risk puanı değişir (§12.6).
 
+### Faz 10 — Monorepo Workspace'leri
+- **Yapılacaklar:** TS/JS'de workspace paketlerinin (`package.json` `workspaces`, `pnpm-workspace.yaml`) import'ları paketlerin kaynak dosyalarına çözülür ve her dosya en yakın tsconfig'i kullanır (§7.2); böylece bir paketteki değişiklik diğer paketlerdeki kullanıcılarına ulaşır.
+- **Kabul kriteri:** Bir paket adı ve alt yolları `exports` (tam anahtarlar, `*` desenleri, koşullar), giriş alanları veya kaynak düzeni üzerinden çözülür; derleme çıktıları ve bildirim dosyaları kaynaklarına eşlenir; `!` hariç tutmalı workspace glob'larına uyulur; iç içe bir tsconfig'in `paths`'i kökünkine üstün gelir; bir paketle yalnızca öneki paylaşan bir ad (`@acme/core-extra`) harici kalır; regresyon seti aynı bulguları korur.
+- **Durum:** Tamam. Testler: çözümleyici birim testleri `npm_workspaces`, `pnpm_workspace_lists`, `workspace_package_entries`, `nearest_tsconfig_wins` ve `package_file_maps_declarations_to_sources`, ve `ts_workspaces` graph senaryosu (paylaşılan paketi bir imzayı değiştiren ve bir export'u silen bir pnpm workspace'i; bir UI paketinden ve kendi tsconfig `paths`'i olan bir uygulamadan kullanılır; ayrıca `!` deseniyle hariç tutulan bir fixture paketi). Regresyon seti aynı bulguları verir; TanStack Query'de etki alanı paketler arasında geçer (§12.6).
+
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
 
@@ -1553,7 +1562,6 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 
 ## Ek B: Sonraki Sürümlere Bırakılan Konular
 
-- Monorepo workspace çözümlemesi (`package.json` workspaces, `pnpm-workspace.yaml`).
 - Yerine koyma içermeyen template literal'lerin string ile eşdeğer sayılması.
 - Python örtük string birleştirmesi (`"a" "b"` = `"ab"`).
 - Fonksiyon ↔ metot dönüşümlerinin (sınıfa taşıma) taşıma olarak tanınması.

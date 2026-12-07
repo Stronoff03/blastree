@@ -1,0 +1,7 @@
+# Workspace packages
+packages:
+  - 'packages/**'
+  - "apps/*"
+  - '!**/fixtures/**'
+catalog:
+  react: ^19.0.0

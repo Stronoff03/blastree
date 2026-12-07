@@ -102,6 +102,8 @@ TS type reference edges (SPEC Phase 8) change no finding. Rerunning the whole se
 
 Python and Go type reference edges (SPEC Phase 9) change no finding either. One risk score changes: logrus `897f3dd` goes from 25 to 21. `logrus_test.go` declares a function that takes the renamed `FieldLogger` as a parameter type, so a test is now in the blast radius and the test coverage multiplier applies.
 
+Monorepo workspace resolution (SPEC Phase 10) changes nothing in this set, which has no workspaces. It was checked on five TanStack Query commits instead (`1ef42087c`, `3e36f30e0`, `645d5d130`, `a1119e5a3`, `b160291d1`), a pnpm workspace of 27 library packages plus examples and integrations, by running the binaries from before and after: the findings and the unresolved import counts are the same, and the blast radius now reaches other packages. For `a1119e5a3` (an internal change to `hydrate` in `query-core`) it grows from 3 definite users to 296, in the framework packages, their tests and the examples; the risk goes from 70 to 100.
+
 All 8 intentional breaks are caught. The sample is small: 35 pull requests from 15 projects. The rate measures this set, not every project.
 
 ## The rule that came out of it
