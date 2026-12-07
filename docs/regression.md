@@ -100,6 +100,8 @@ For each control, the head commit was searched for the old name: none of them ke
 
 TS type reference edges (SPEC Phase 8) change no finding. Rerunning the whole set with them changes one risk score: zustand `943af08` goes from 41 to 49, because `devtools` and the module of `src/middleware/devtools.ts` use the changed type `StoreApiWithDevtools`, so they are now in its blast radius.
 
+Python and Go type reference edges (SPEC Phase 9) change no finding either. One risk score changes: logrus `897f3dd` goes from 25 to 21. `logrus_test.go` declares a function that takes the renamed `FieldLogger` as a parameter type, so a test is now in the blast radius and the test coverage multiplier applies.
+
 All 8 intentional breaks are caught. The sample is small: 35 pull requests from 15 projects. The rate measures this set, not every project.
 
 ## The rule that came out of it

@@ -724,6 +724,88 @@ fn python_references() {
     assert_ref(&file, module, "main", is_call);
 }
 
+const PY_TYPE_REFS: &str = r#"
+import models
+from typing import Annotated, Optional
+
+def total(order: Order, fee: Optional[Fee] = None) -> Money:
+    return 0
+
+def view(cart: models.Cart, items: list["Item"]) -> "models.Snapshot":
+    return cart
+
+class Shop(Base):
+    owner: Owner
+    entries: dict[str, Entry | None]
+
+    def get(self) -> Product:
+        return Product()
+
+config: Config = load()
+checked: Annotated[int, Field(gt=0)] = 1
+
+def first[Item](items: list[Item]) -> Item:
+    return items[0]
+
+class Box[Content]:
+    def set(self, v: Content) -> Content:
+        return v
+
+type Pair[Left] = tuple[Left, Right]
+"#;
+
+#[test]
+fn python_type_references() {
+    let file = parse(LanguageId::Python, PY_TYPE_REFS);
+    for target in ["Order", "Optional", "Fee", "Money"] {
+        assert_ref(&file, "total", target, is_type_ref);
+    }
+    assert_ref(
+        &file,
+        "view",
+        "Cart",
+        |k| matches!(k, ReferenceKind::TypeRef { qualifier: Some(q) } if q == "models"),
+    );
+    // String annotations are forward references.
+    assert_ref(&file, "view", "Item", is_type_ref);
+    assert_ref(
+        &file,
+        "view",
+        "Snapshot",
+        |k| matches!(k, ReferenceKind::TypeRef { qualifier: Some(q) } if q == "models"),
+    );
+    for target in ["Owner", "Entry"] {
+        assert_ref(&file, "Shop", target, is_type_ref);
+    }
+    assert_ref(&file, "Shop.get", "Product", is_type_ref);
+    assert_ref(&file, "<module>", "Config", is_type_ref);
+    assert_ref(&file, "<module>", "Annotated", is_type_ref);
+    // A `type` statement is module-level code, like any assignment.
+    assert_ref(&file, "<module>", "Right", is_type_ref);
+
+    // A base class is `Extends`; a call inside an annotation is a call.
+    assert!(!has_ref(&file, "Shop", "Base", is_type_ref));
+    assert!(!has_ref(&file, "<module>", "Field", is_type_ref));
+    assert_ref(&file, "<module>", "Field", is_call);
+    // `Product()` in a body is a call.
+    assert_ref(&file, "Shop.get", "Product", is_call);
+    // PEP 695 type parameters shadow real types, and are not references.
+    for (from, target) in [
+        ("first", "Item"),
+        ("Box.set", "Content"),
+        ("Box", "Content"),
+        ("<module>", "Left"),
+        ("<module>", "Pair"),
+    ] {
+        assert!(
+            !has_ref(&file, from, target, is_type_ref),
+            "{from} -> {target} should not be a type reference"
+        );
+    }
+    // Built-in names are references like any other, but resolve to nothing.
+    assert!(!has_ref(&file, "total", "self", |_| true));
+}
+
 #[test]
 fn python_entry_points() {
     let file = parse(LanguageId::Python, PY);
@@ -956,6 +1038,103 @@ fn go_references() {
     // Functions passed as values.
     assert!(has("main", "listUsers", &ReferenceKind::ValueRef));
     assert!(has("main", "New", &ReferenceKind::ValueRef));
+}
+
+const GO_TYPE_REFS: &str = r#"
+package shop
+
+import "example.com/shop/models"
+
+type Order struct {
+	Base
+	*Audit
+	Lines   []Line
+	Owner   models.Customer
+	Total   Money
+}
+
+type Store interface {
+	Reader
+	Get(id ID) (*Order, error)
+}
+
+type Alias = models.Legacy
+
+func Checkout(o *Order, fees map[string]Fee) (Receipt, error) {
+	r := Receipt{}
+	v, _ := any(o).(Stamp)
+	_ = v
+	items := make([]Item, 0)
+	_ = items
+	return r, nil
+}
+
+func (o *Order) Sum(rate Rate) Money { return 0 }
+
+func Map[K comparable, V any](in map[K]V, f func(V) Result) []V { return nil }
+
+type List[T any] struct{ items []T }
+
+func (l *List[T]) Push(v T, n Count) {}
+"#;
+
+#[test]
+fn go_type_references() {
+    let file = parse_at("shop/shop.go", LanguageId::Go, GO_TYPE_REFS);
+    for target in ["Line", "Money"] {
+        assert_ref(&file, "Order", target, is_type_ref);
+    }
+    assert_ref(
+        &file,
+        "Order",
+        "Customer",
+        |k| matches!(k, ReferenceKind::TypeRef { qualifier: Some(q) } if q == "models"),
+    );
+    assert_ref(&file, "Store", "ID", is_type_ref);
+    assert_ref(&file, "Store", "Order", is_type_ref);
+    assert_ref(
+        &file,
+        "Alias",
+        "Legacy",
+        |k| matches!(k, ReferenceKind::TypeRef { qualifier: Some(q) } if q == "models"),
+    );
+    for target in ["Order", "Fee", "Receipt", "Stamp", "Item"] {
+        assert_ref(&file, "Checkout", target, is_type_ref);
+    }
+    assert_ref(&file, "Order.Sum", "Rate", is_type_ref);
+    assert_ref(&file, "Order.Sum", "Money", is_type_ref);
+    assert_ref(&file, "Map", "Result", is_type_ref);
+    assert_ref(&file, "List.Push", "Count", is_type_ref);
+
+    // `Receipt{}` constructs a value; embedded types are `Extends`.
+    assert_ref(&file, "Checkout", "Receipt", |k| {
+        matches!(k, ReferenceKind::New { qualifier: None })
+    });
+    for (from, target) in [("Order", "Base"), ("Order", "Audit"), ("Store", "Reader")] {
+        assert_ref(&file, from, target, |k| matches!(k, ReferenceKind::Extends));
+        assert!(
+            !has_ref(&file, from, target, is_type_ref),
+            "{from} -> {target}"
+        );
+    }
+    // Not references: declared names, the receiver's own type, type
+    // parameters (including those a generic receiver declares).
+    for (from, target) in [
+        ("Order", "Order"),
+        ("Order.Sum", "Order"),
+        ("Map", "K"),
+        ("Map", "V"),
+        ("List", "T"),
+        ("List.Push", "List"),
+        ("List.Push", "T"),
+    ] {
+        assert!(
+            !has_ref(&file, from, target, is_type_ref),
+            "{from} -> {target} should not be a type reference"
+        );
+    }
+    // The name part of `models.Customer` is not a separate reference.
+    assert!(!has_ref(&file, "Order", "Customer", is_type_ref));
 }
 
 #[test]

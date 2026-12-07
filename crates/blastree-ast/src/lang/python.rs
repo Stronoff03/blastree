@@ -636,7 +636,124 @@ fn collect_references(
                 push(label.to_string(), ReferenceKind::ValueRef);
             }
         }
+        "identifier"
+            if !matches!(parent_kind, Some("attribute"))
+                && in_annotation(arena, id)
+                && !arena
+                    .label(id)
+                    .is_some_and(|l| is_type_parameter(arena, id, l)) =>
+        {
+            if let Some(label) = arena.label(id) {
+                push(
+                    label.to_string(),
+                    ReferenceKind::TypeRef { qualifier: None },
+                );
+            }
+        }
+        // `models.Order`: the whole chain, once, at its outermost node.
+        "attribute" if !matches!(parent_kind, Some("attribute")) && in_annotation(arena, id) => {
+            if let Some((qualifier, target)) = callee(arena, id) {
+                push(target, ReferenceKind::TypeRef { qualifier });
+            }
+        }
+        // A forward reference: `-> "Order"`, `list["models.Order"]`.
+        "string" if in_annotation(arena, id) => {
+            if let Some((qualifier, target)) = forward_reference(arena.text(id)) {
+                push(target, ReferenceKind::TypeRef { qualifier });
+            }
+        }
         _ => {}
+    }
+}
+
+/// Whether `id` is part of a type annotation (SPEC §7.3): a parameter,
+/// return or variable annotation, or the right side of a `type` alias
+/// statement. Names inside a call within the annotation
+/// (`Annotated[int, Field(gt=0)]`) are calls and values, not types; the
+/// declared type parameters of a generic (`def f[T]`) and the left side of
+/// `type Alias = ...` are declarations.
+fn in_annotation(arena: &AstArena, id: NodeId) -> bool {
+    let mut in_type = false;
+    let mut child = id;
+    let mut current = arena.parent(id);
+    while let Some(node) = current {
+        match arena.kind(node) {
+            "call" | "lambda" | "argument_list" | "keyword_argument" if !in_type => return false,
+            "type" => in_type = true,
+            "type_parameter" if arena.node(node).field == Some("type_parameters") => {
+                return false;
+            }
+            "type_alias_statement" => return arena.node(child).field == Some("right"),
+            "block"
+            | "module"
+            | "expression_statement"
+            | "function_definition"
+            | "class_definition" => return in_type,
+            _ => {}
+        }
+        child = node;
+        current = arena.parent(node);
+    }
+    in_type
+}
+
+/// Whether `name` is a type parameter in scope: declared by an enclosing
+/// generic function or class (`def f[T]`, `class Box[T]`, PEP 695) or by
+/// the enclosing `type Alias[T] = ...`.
+fn is_type_parameter(arena: &AstArena, id: NodeId, name: &str) -> bool {
+    let declares = |params: NodeId| {
+        let mut stack = vec![params];
+        while let Some(node) = stack.pop() {
+            if arena.kind(node) == "identifier" && arena.label(node) == Some(name) {
+                return true;
+            }
+            // A bound's own names (`T: Base`) are not declarations, but they
+            // are not uses either; any match on the parameter list is enough.
+            stack.extend(arena.named_children(node));
+        }
+        false
+    };
+    let mut current = arena.parent(id);
+    while let Some(node) = current {
+        let params = match arena.kind(node) {
+            "function_definition" | "class_definition" => {
+                arena.child_by_field(node, "type_parameters")
+            }
+            "type_alias_statement" => arena
+                .child_by_field(node, "left")
+                .and_then(|left| arena.named_children(left).next())
+                .filter(|&g| arena.kind(g) == "generic_type")
+                .and_then(|g| {
+                    arena
+                        .named_children(g)
+                        .find(|c| arena.kind(*c) == "type_parameter")
+                }),
+            _ => None,
+        };
+        if params.is_some_and(declares) {
+            return true;
+        }
+        current = arena.parent(node);
+    }
+    false
+}
+
+/// `"Order"` or `'models.Order'`: a string annotation that is a plain
+/// dotted name. Strings with a prefix or anything else are not names.
+fn forward_reference(raw: &str) -> Option<(Option<String>, String)> {
+    let quote = raw.chars().next().filter(|c| matches!(c, '"' | '\''))?;
+    let inner = raw.strip_prefix(quote)?.strip_suffix(quote)?;
+    let is_name = |s: &str| {
+        let mut chars = s.chars();
+        chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+            && chars.all(|c| c == '_' || c.is_alphanumeric())
+    };
+    if inner.is_empty() || !inner.split('.').all(is_name) {
+        return None;
+    }
+    match inner.rsplit_once('.') {
+        Some((qualifier, name)) => Some((Some(qualifier.to_string()), name.to_string())),
+        None => Some((None, inner.to_string())),
     }
 }
 

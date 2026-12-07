@@ -779,8 +779,131 @@ fn collect_references(
                 push(label.to_string(), ReferenceKind::ValueRef);
             }
         }
+        "type_identifier" if is_type_reference(arena, id) => {
+            if let Some(label) = arena.label(id)
+                && !is_type_parameter(arena, id, label)
+            {
+                push(
+                    label.to_string(),
+                    ReferenceKind::TypeRef { qualifier: None },
+                );
+            }
+        }
+        "qualified_type" if is_type_reference(arena, id) => {
+            let package = arena
+                .child_by_field(id, "package")
+                .and_then(|p| arena.label(p));
+            let name = arena
+                .child_by_field(id, "name")
+                .and_then(|n| arena.label(n));
+            if let (Some(package), Some(name)) = (package, name) {
+                push(
+                    name.to_string(),
+                    ReferenceKind::TypeRef {
+                        qualifier: Some(package.to_string()),
+                    },
+                );
+            }
+        }
         _ => {}
     }
+}
+
+/// A type name used as a type (SPEC §7.3), excluding: a name being declared
+/// (`type Order struct`), the name part of `pkg.Order` (reported as a
+/// whole), the type of a composite literal (a `New` reference), an embedded
+/// field or interface (an `Extends` reference) and a method's receiver
+/// type (the method already belongs to it).
+fn is_type_reference(arena: &AstArena, id: NodeId) -> bool {
+    let Some(parent) = arena.parent(id) else {
+        return false;
+    };
+    let field = arena.node(id).field;
+    match arena.kind(parent) {
+        "type_spec" | "type_alias" if field == Some("name") => return false,
+        "qualified_type" => return false,
+        _ => {}
+    }
+    let mut head = id;
+    if arena.kind(parent) == "generic_type" && field == Some("type") {
+        head = parent;
+    }
+    while let Some(p) = arena
+        .parent(head)
+        .filter(|&p| arena.kind(p) == "pointer_type")
+    {
+        head = p;
+    }
+    if let Some(owner) = arena.parent(head) {
+        let head_field = arena.node(head).field;
+        let excluded = match arena.kind(owner) {
+            "composite_literal" => head_field == Some("type"),
+            "field_declaration" => {
+                head_field == Some("type") && arena.child_by_field(owner, "name").is_none()
+            }
+            "type_elem" => {
+                arena.named_children(owner).count() == 1
+                    && arena
+                        .parent(owner)
+                        .is_some_and(|i| arena.kind(i) == "interface_type")
+            }
+            _ => false,
+        };
+        if excluded {
+            return false;
+        }
+    }
+    let mut current = arena.parent(id);
+    let mut child = id;
+    while let Some(node) = current {
+        if arena.kind(node) == "method_declaration" {
+            return arena.node(child).field != Some("receiver");
+        }
+        child = node;
+        current = arena.parent(node);
+    }
+    true
+}
+
+/// Whether `name` is a type parameter in scope: declared by an enclosing
+/// generic function or type (`func Map[K comparable, V any]`,
+/// `type List[T any]`), or by the receiver of a method on a generic type
+/// (`func (l *List[T]) Push(v T)`).
+fn is_type_parameter(arena: &AstArena, id: NodeId, name: &str) -> bool {
+    let mut current = arena.parent(id);
+    while let Some(node) = current {
+        if let Some(params) = arena.child_by_field(node, "type_parameters")
+            && arena.named_children(params).any(|decl| {
+                arena
+                    .children_by_field(decl, "name")
+                    .any(|n| arena.label(n) == Some(name))
+            })
+        {
+            return true;
+        }
+        if arena.kind(node) == "method_declaration"
+            && let Some(receiver) = arena.child_by_field(node, "receiver")
+        {
+            let mut stack = vec![receiver];
+            while let Some(n) = stack.pop() {
+                // Every name inside the receiver type's `[...]` declares a
+                // type parameter (`List[T]`, `Map[K, V]`).
+                if arena.kind(n) == "type_arguments" {
+                    let mut names = vec![n];
+                    while let Some(a) = names.pop() {
+                        if arena.kind(a) == "type_identifier" && arena.label(a) == Some(name) {
+                            return true;
+                        }
+                        names.extend(arena.named_children(a));
+                    }
+                    continue;
+                }
+                stack.extend(arena.named_children(n));
+            }
+        }
+        current = arena.parent(node);
+    }
+    false
 }
 
 /// The package name an import binds by default: the last path element,
