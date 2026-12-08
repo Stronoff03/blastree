@@ -68,6 +68,7 @@ The blast radius follows every changed symbol through the call graph to its call
 | JavaScript | `.js`, `.jsx`, `.mjs`, `.cjs` | yes | yes |
 | Python | `.py`, `.pyi` | yes | yes |
 | Go | `.go` | yes | yes |
+| Rust | `.rs` | yes | same file and by name only (full call graph planned) |
 
 Files in other languages are still listed with their line counts, but they are not analyzed on the AST.
 

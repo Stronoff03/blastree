@@ -1,0 +1,81 @@
+---
+source: crates/blastree-diff/tests/scenarios.rs
+expression: render(& result)
+---
+breaking_api updated `<module>` in lib.rs [L3-3 -> L3-3] #f4205250b9ab7ab4
+    Changed module-level code
+    - export_changed (structural) - -> 3: added `pricing::price_of`
+    - export_removed (breaking_api) 3 -> -: re-export `discount` removed
+    - export_changed (structural) 3 -> -: removed `pricing::{discount, price_of}`
+breaking_api updated `Options` in lib.rs [L6-11 -> L6-12] exported #930d5a446bdf986c
+    Changed struct `Options`
+    - literal_changed (behavioral) 8 -> 8: `"r"` -> `"retries"`
+    - type_annotation_changed (breaking_api) 9 -> 9: `u32` -> `u64`
+    - type_annotation_changed (structural) - -> 10: added `Option<String>`
+    - type_annotation_changed (structural) 10 -> -: removed `String`
+    - statement_inserted (structural) - -> 11: added `debug: bool`
+breaking_api updated `Point` in lib.rs [L14-17 -> L15-19] exported #70bb247dbc3a4e49
+    Changed struct `Point`
+    - statement_inserted (breaking_api) - -> 18: added `pub z: i32`
+breaking_api updated `Config` in lib.rs [L19-20 -> L21-22] exported #b8dd20928fe10969
+    Changed struct `Config`
+    - statement_deleted (behavioral) 19 -> -: removed `Clone`
+    - export_removed (breaking_api) 19 -> 21: derived trait `Clone` removed
+breaking_api updated `Shape` in lib.rs [L22-25 -> L24-28] exported #9a71d099f910f9f3
+    Changed enum `Shape`
+    - statement_inserted (breaking_api) - -> 27: added `Triangle(f64, f64)`
+structural updated `Event` in lib.rs [L27-31 -> L30-35] exported #568ba2a80fe73085
+    Changed enum `Event`
+    - statement_inserted (structural) - -> 34: added `Pause`
+behavioral updated `Level` in lib.rs [L33-36 -> L37-40] exported #1923f0dfdb361e80
+    Changed enum `Level`
+    - literal_changed (behavioral) 35 -> 39: `2` -> `3`
+breaking_api updated `Store.all` in lib.rs [L41-43 -> L45-45] exported #3137f79cbee75f41
+    Changed method `Store.all`
+    - statement_deleted (behavioral) 41 -> -: removed `{ Vec::new() }`
+    - signature_changed (breaking_api) 41 -> 45: default body removed: every implementation must define it
+breaking_api inserted `Store.put` in lib.rs [- -> L47-47] exported #92352e5664206570
+    Added method `Store.put`
+    - signature_changed (breaking_api) - -> 47: required method `Store.put` added to an exported trait
+behavioral inserted `Store.len` in lib.rs [- -> L49-51] exported #4ca36a15534d7ca2
+    Added method `Store.len`
+breaking_api updated `Cache` in lib.rs [L46-46 -> L54-54] exported #3cfe9b40eb946cdf
+    Changed trait `Cache`
+    - statement_inserted (breaking_api) - -> 54: added `Sync`
+breaking_api updated `Client.new` in lib.rs [L53-56 -> L61-63] exported #7bc79c072380c4c2
+    Changed method `Client.new`
+    - signature_changed (structural) 53 -> -: removed `name: &str`
+    - statement_deleted (behavioral) 54 -> -: removed `let _ = name;`
+    - signature_changed (breaking_api) 53 -> 61: parameter `name` removed
+breaking_api updated `Client.get` in lib.rs [L58-63 -> L65-70] exported #a8ec304d13b0bfd3
+    Changed method `Client.get`
+    - signature_changed (structural) - -> 65: added `mut`
+    - signature_changed (breaking_api) 58 -> 65: type of parameter `self` changed from `&self` to `&mut self`
+breaking_api updated `Client.fetch` in lib.rs [L65-67 -> L72-74] exported #688a7ac206da5e44
+    Changed method `Client.fetch`
+    - statement_inserted (behavioral) - -> 72: added `async`
+    - signature_changed (breaking_api) 65 -> 72: became async
+    - signature_changed (breaking_api) 65 -> 72: return type changed from `u32` to `u64`
+    - type_annotation_changed (structural) 65 -> 72: `u32` -> `u64`
+structural updated `Client.bump` in lib.rs [L69-71 -> L76-78] #9c614c14e6b9a383
+    Changed method `Client.bump`
+    - local_rename (structural) 70 -> 77: `x` -> `v`
+behavioral updated `internal` in lib.rs [L74-76 -> L81-83] #ef4220ad4fd348c3
+    Changed function `internal`
+    - literal_changed (behavioral) 75 -> -: removed `2`
+    - signature_changed (structural) - -> 81: added `b: u32`
+    - statement_inserted (behavioral) - -> 82: added `b`
+cosmetic updated `format` in lib.rs [L78-80 -> L85-87] exported #86d5c707388a2b84
+    Reformatted function `format` (no semantic change)
+structural updated `Pair` in lib.rs [L82-82 -> L89-89] exported #3a6303b8d60ed631
+    Changed struct `Pair`
+    - statement_inserted (structural) - -> 89: added `pub`
+breaking_api updated `Token` in lib.rs [L84-86 -> L91-94] exported #6da4523fd8e77fc5
+    Changed struct `Token`
+    - signature_changed (breaking_api) 84 -> 91: became `#[non_exhaustive]`
+breaking_api updated `Limits` in lib.rs [L88-90 -> L96-98] exported #0d68c624b080e1fb
+    Changed struct `Limits`
+    - expression_changed (breaking_api) 89 -> 97: `pub` -> `pub(crate)`
+--- lines ---
+lib.rs: semantic 21, structural 13, cosmetic 14
+total: 48 changed, noise 56%

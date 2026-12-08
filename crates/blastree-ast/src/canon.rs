@@ -399,6 +399,148 @@ fn exact_decimal(lower: &str) -> Option<String> {
     Some(format!("{trimmed}e{exponent}"))
 }
 
+/// Canonical label of a Rust string literal (`"..."`, `r#"..."#`, `b"..."`,
+/// `br"..."`, `c"..."`): its decoded value, so escapes and raw spellings
+/// of the same text are equal. Byte strings get a `b` prefix and C strings
+/// a `c` prefix, since their types differ from `&str`.
+pub(crate) fn rust_string(raw: &str) -> Option<String> {
+    let (prefix, rest) = match raw.as_bytes().first()? {
+        b'b' => ("b", &raw[1..]),
+        b'c' => ("c", &raw[1..]),
+        _ => ("", raw),
+    };
+    let bytes = if let Some(raw_body) = rest.strip_prefix('r') {
+        let hashes = raw_body.len() - raw_body.trim_start_matches('#').len();
+        let body = raw_body[hashes..].strip_prefix('"')?;
+        let body = body.strip_suffix(&"#".repeat(hashes))?.strip_suffix('"')?;
+        // Rust source is normalized to `\n` line endings.
+        body.replace("\r\n", "\n").into_bytes()
+    } else {
+        let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
+        rust_unescape(inner, true)?
+    };
+    let text = match String::from_utf8(bytes) {
+        Ok(text) => encode_str(&text),
+        // Bytes that are not UTF-8 (`b"\xff"`): spell every byte.
+        Err(e) => {
+            let mut out = String::from("[");
+            for b in e.into_bytes() {
+                let _ = write!(out, "{b},");
+            }
+            out.push(']');
+            out
+        }
+    };
+    Some(format!("{prefix}{text}"))
+}
+
+/// Canonical label of a Rust character or byte literal: its code point,
+/// with a `char:` or `byte:` prefix, so `'A'`, `'\x41'` and `'\u{41}'` are
+/// equal and `b'A'` (a `u8`) is not.
+pub(crate) fn rust_char(raw: &str) -> Option<String> {
+    let (prefix, rest) = match raw.strip_prefix('b') {
+        Some(rest) => ("byte", rest),
+        None => ("char", raw),
+    };
+    let inner = rest.strip_prefix('\'')?.strip_suffix('\'')?;
+    let bytes = rust_unescape(inner, false)?;
+    let text = String::from_utf8(bytes.clone()).ok();
+    let value = match text.as_deref().map(|t| {
+        let mut chars = t.chars();
+        (chars.next(), chars.next())
+    }) {
+        Some((Some(c), None)) => c as u32,
+        _ if bytes.len() == 1 => u32::from(bytes[0]),
+        _ => return None,
+    };
+    Some(format!("{prefix}:{value}"))
+}
+
+/// Decodes the escapes of a Rust string or character body. `\` before a
+/// line break skips the break and the whitespace after it (strings only).
+fn rust_unescape(inner: &str, string: bool) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(inner.len());
+    let mut chars = inner.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            if c == '\r' && chars.peek() == Some(&'\n') {
+                continue;
+            }
+            let mut buf = [0; 4];
+            out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        match chars.next()? {
+            'n' => out.push(b'\n'),
+            'r' => out.push(b'\r'),
+            't' => out.push(b'\t'),
+            '\\' => out.push(b'\\'),
+            '0' => out.push(0),
+            '\'' => out.push(b'\''),
+            '"' => out.push(b'"'),
+            'x' => {
+                let digits: String = chars.by_ref().take(2).collect();
+                out.push(u8::from_str_radix(&digits, 16).ok()?);
+            }
+            'u' => {
+                if chars.next()? != '{' {
+                    return None;
+                }
+                let mut digits = String::new();
+                loop {
+                    match chars.next()? {
+                        '}' => break,
+                        '_' => {}
+                        d => digits.push(d),
+                    }
+                }
+                let c = char::from_u32(u32::from_str_radix(&digits, 16).ok()?)?;
+                let mut buf = [0; 4];
+                out.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            }
+            '\n' | '\r' if string => {
+                while chars.peek().is_some_and(|c| c.is_whitespace()) {
+                    chars.next();
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+const RUST_INT_SUFFIXES: &[&str] = &[
+    "u128", "usize", "u16", "u32", "u64", "u8", "i128", "isize", "i16", "i32", "i64", "i8",
+];
+
+/// Canonical label of a Rust integer or float literal: the value and the
+/// type suffix, if any (`0x1F`, `31` and `3_1` are `int:31`; `1u8` is
+/// `int:1:u8`; `1.5e3` and `1500.0` are `float:15e2`). Floats keep their
+/// exact decimal value, like Go constants.
+pub(crate) fn rust_number(kind: &str, raw: &str) -> String {
+    let lower = strip_underscores(raw).to_ascii_lowercase();
+    let radix = lower.starts_with("0x") || lower.starts_with("0o") || lower.starts_with("0b");
+    let int_suffix = RUST_INT_SUFFIXES
+        .iter()
+        .find(|s| lower.ends_with(**s) && lower.len() > s.len());
+    let float_suffix = ["f32", "f64"]
+        .iter()
+        .find(|s| !radix && lower.ends_with(**s) && lower.len() > s.len());
+    let suffixed = |label: String, suffix: Option<&&str>| match suffix {
+        Some(s) => format!("{label}:{s}"),
+        None => label,
+    };
+    if kind == "float_literal" || float_suffix.is_some() {
+        let body = float_suffix.map_or(lower.as_str(), |s| &lower[..lower.len() - s.len()]);
+        let body = body.strip_suffix('.').unwrap_or(body);
+        let value = exact_decimal(body).unwrap_or_else(|| body.to_string());
+        return suffixed(format!("float:{value}"), float_suffix);
+    }
+    let body = int_suffix.map_or(lower.as_str(), |s| &lower[..lower.len() - s.len()]);
+    let value = parse_int(body).map_or_else(|| body.to_string(), |v| v.to_string());
+    suffixed(format!("int:{value}"), int_suffix)
+}
+
 /// Applies the JSX whitespace rules: lines are trimmed at line breaks,
 /// whitespace-only lines are removed and the rest joined with one space.
 /// An empty result means the text node carries no content.
@@ -458,6 +600,44 @@ fn format_f64(value: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rust_literals() {
+        let label = |raw: &str| rust_string(raw).expect("decodable");
+        assert_eq!(label(r#""a\"b""#), label(r###"r#"a"b"#"###));
+        assert_eq!(label(r#""\x41\u{42}\n""#), label("\"AB\n\""));
+        assert_eq!(label("\"one \\\n    two\""), label("\"one two\""));
+        assert_ne!(label(r#""x""#), label(r#"b"x""#));
+        assert_ne!(label(r#"b"x""#), label(r#"c"x""#));
+        assert_eq!(label(r#"b"x""#), label(r#"br"x""#));
+        assert_eq!(label(r#"b"\xff""#), "b[255,]");
+        assert_eq!(rust_char("'A'"), rust_char(r"'\x41'"));
+        assert_eq!(rust_char("'A'"), rust_char(r"'\u{41}'"));
+        assert_eq!(rust_char("'A'").as_deref(), Some("char:65"));
+        assert_eq!(rust_char("b'A'").as_deref(), Some("byte:65"));
+        assert_eq!(rust_number("integer_literal", "0x1F"), "int:31");
+        assert_eq!(rust_number("integer_literal", "3_1"), "int:31");
+        assert_eq!(rust_number("integer_literal", "1_u8"), "int:1:u8");
+        assert_eq!(rust_number("integer_literal", "0xffu8"), "int:255:u8");
+        assert_ne!(
+            rust_number("integer_literal", "1"),
+            rust_number("integer_literal", "1u64")
+        );
+        assert_eq!(
+            rust_number("float_literal", "1.5e3"),
+            rust_number("float_literal", "1500.0")
+        );
+        assert_eq!(
+            rust_number("float_literal", "1."),
+            rust_number("float_literal", "1.0")
+        );
+        assert_eq!(rust_number("integer_literal", "2f32"), "float:2e0:f32");
+        assert_eq!(rust_number("float_literal", "2.0_f32"), "float:2e0:f32");
+        assert_ne!(
+            rust_number("float_literal", "1.0"),
+            rust_number("integer_literal", "1")
+        );
+    }
 
     fn js_label(raw: &str) -> String {
         encode_str(&decode_js_string(raw).expect("decodable"))

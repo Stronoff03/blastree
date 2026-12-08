@@ -221,7 +221,7 @@ pub struct AstArena {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LanguageId { TypeScript, Tsx, JavaScript, Python }
+pub enum LanguageId { TypeScript, Tsx, JavaScript, Python, Go, Rust }
 
 #[derive(Debug, Clone)]
 pub struct Trivia { pub kind: TriviaKind, pub span: Span }
@@ -678,6 +678,7 @@ For each changed file, in order:
 | `.js`, `.jsx`, `.mjs`, `.cjs` | `tree-sitter-javascript` |
 | `.py`, `.pyi` | `tree-sitter-python` |
 | `.go` | `tree-sitter-go` |
+| `.rs` | `tree-sitter-rust` |
 
 Anything else → `unsupported_language`. Files turned away by these steps are not silently skipped; the report lists them, with line statistics, in its "not analyzed on the AST" section.
 
@@ -697,6 +698,7 @@ The IR is built by a pre-order walk over the tree-sitter tree. `LanguageAdapter:
 
 **b) `Drop` — meaningless delimiters**
 - Anonymous delimiter tokens: `,` `;` `(` `)` `[` `]` `{` `}` and their equivalents in each language. The structure is already carried by the parent node's kind (`arguments`, `array`, `object`, `tuple`...), so dropping these tokens is safe. Trailing commas and semicolon/ASI differences disappear as a result.
+- **Exception (Rust):** the arguments of a macro call or attribute (`vec![...]`, `#[derive(...)]`) are a token tree, raw tokens whose delimiters are the only structure. They are kept there, so `vec![(1, 2)]` and `vec![[1, 2]]` stay different; only a trailing comma before the closing delimiter is dropped.
 - **Operators and keywords are kept** (`+`, `===`, `!`, `?.`, `async`, `static`, `await`...): they carry meaning.
 
 **c) `Unwrap` — redundant grouping parentheses**
@@ -717,6 +719,10 @@ In tree-sitter, string literals are not leaves (they have `string_fragment`, `es
 | Go string (`".."`, `` `..` ``) | Go strings are byte sequences: escapes (`\n`, `\"`, `\xHH`, `\ooo`, `\uHHHH`, `\UHHHHHHHH`) are decoded to bytes, so `"\xc3\xa9"`, `"é"` and `"é"` are one string. Raw strings lose their carriage returns (Go spec), so `` `a"b` `` = `"a\"b"`. Raw text when the bytes are not valid UTF-8 or an escape is invalid. |
 | Go rune (`'a'`) | Labelled with its code point and a `rune:` prefix: `'a'` = `'\x61'` = `'a'`, but not `97` (a different default type). |
 | Go number | Go constants are exact, so floats are **not** rounded to `f64`: the label is the exact decimal value, as significant digits and a power of ten (`1.5e3` = `1500.0` → `float:15e2`; `0.1` ≠ `0.10000000000000000001`). Integers are converted to decimal with an `int:` prefix (`0x1F`, `0o37`, `037` → `int:31`: a leading `0` means octal). Imaginary numbers get an `imag:` prefix (`1i` = `1.0i`). Hexadecimal floats stay raw. |
+| Rust string (`".."`, `r#".."#`, `b".."`, `c".."`) | Escapes (`\n`, `\xHH`, `\u{H..}`, line continuation) are decoded and the label is the decoded value, so a raw string equals its escaped spelling (`r"a"` = `"a"`). **`b` and `c` prefixes are kept** (`&[u8]` and `&CStr` are different types); `br".."` = `b".."`. Byte strings that are not UTF-8 are labelled with their bytes. |
+| Rust char and byte (`'a'`, `b'a'`) | The code point with a `char:` or `byte:` prefix: `'A'` = `'\x41'` = `'\u{41}'`, but `b'A'` (a `u8`) is not `'A'`. |
+| Rust number | Like Go, values are exact: integers become decimal (`0x1F`, `0o37`, `3_1` → `int:31`), floats their exact decimal (`1.5e3` = `1500.0`, `1.` = `1.0`). **The type suffix is kept** (`1u8` → `int:1:u8`, so `1` ≠ `1u8`); `f32`/`f64` on a decimal integer makes a float (`2f32` = `2.0_f32`). |
+| Rust visibility (`pub`, `pub(crate)`) | One leaf labelled with its compact text (`pub( crate )` = `pub(crate)`), so that narrowing a visibility is an update of one node and the many `pub` tokens of a file are not matched across items. |
 | Regex | Raw text. |
 
 **e) Structural equivalences (synthetic normalization)**
@@ -741,8 +747,12 @@ In tree-sitter, string literals are not leaves (they have `string_fragment`, `es
 | `gofmt -s`: `[]T{T{1}}` vs `[]T{{1}}`; `[]*T{&T{1}}` vs `[]*T{{1}}`; `map[K]V{K{1}: V{2}}` vs `map[K]V{{1}: {2}}` | `UnwrapField("body")`: a composite literal written as an element, key or value of an array, slice or map literal is replaced by its `{...}` body when its type is written the same way (whitespace ignored) as the element, key or value type. The outer literal's type is read from its own text, or, when it is itself elided, from the literal around it. For `&T{...}` the expected type must be `*T`, and the `&` goes too (`UnwrapField("operand")`). Like gofmt, the rule only reads the syntax: `S{T{}}` with a struct type `S`, or `[]any{T{}}`, keeps its `T`. |
 | `gofmt -s`: `s[a:len(s)]` vs `s[a:]` | The end of a slice expression is dropped when it is `len(s)`, `s` is the sliced identifier itself and there is no capacity. `s.f[a:len(s.f)]` is kept, as gofmt keeps it. |
 | `gofmt -s`: `for x, _ = range v` vs `for x = range v`; `for _ = range v` vs `for range v` | A blank second variable of a `range` clause is dropped; an all-blank left side is dropped with its `=` or `:=`. |
+| Rust attributes: `#[derive(Debug)] struct A;` vs the same on two lines | Attributes are siblings of the item they annotate in the grammar. The IR builder wraps a run of attributes (and the comments among them) and the next item in a synthetic `attributed_item` node, like a Python `decorated_definition`, so an attribute change is a change of the definition (`LanguageAdapter::is_attribute`). |
+| Rust `use a::{c, b}` vs `use a::{b, c}` | The names of a `use` list are an unordered set (rustfmt sorts them). |
+| Rust `return x;` vs `return x` at the end of a block (also `break`, `continue`) | rustfmt adds the `;`; the expression diverges either way, so the statement is replaced by the expression. `x;` and `x` stay different. |
+| Rust stray `;`: `match x { .. };` | An `empty_statement` is dropped. Parentheses are unwrapped, except around a called field: `(self.f)()` calls a field, `self.f()` a method. |
 
-> **Limit:** these rules cover the common transformations of Prettier, Black and gofmt (with and without `-s`); a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier, Black and gofmt output (§12).
+> **Limit:** these rules cover the common transformations of Prettier, Black and gofmt (with and without `-s`); a bit-identical hash for every formatter's output is not guaranteed. Coverage is measured with a test corpus of real Prettier, Black and gofmt output (§12). rustfmt is covered by the equivalence tests so far; a rustfmt corpus is planned with the Rust call graph (Phase 11b).
 
 ### 6.3. Merkle Hash
 
@@ -765,7 +775,7 @@ Matching is an adaptation of the GumTree algorithm. File pairs are formed as fol
 
 **Phase A — top-down within a file (isomorphic subtrees):**
 - The nodes of both trees go into priority queues by `height`. Starting from the highest, subtrees with equal `subtree_hash` and `height >= min_height` (2 by default) are matched, together with all their descendants.
-- When the same hash has several candidates, the candidate pairs are held back and finally chosen by the Dice similarity of their parents, with the smallest pre-order index difference breaking ties (deterministic).
+- When the same hash has several candidates, the candidate pairs are held back and finally chosen by the Dice similarity of their parents, with the smallest pre-order index difference breaking ties (deterministic). Only pairs that pass the definition scope constraint of phase B are kept, so a small repeated subtree of one definition (a Rust `pub(crate)`, a common call) is not matched into another definition.
 
 **Phase B — one-to-one moves across the pull request (`CrossFileMoved`):**
 - The **maximal** definition subtrees still unmatched after phase A (`FunctionDef`, `MethodDef`, `ClassOrStructDef`, `InterfaceOrTraitDef`, `TypeAliasDef`; excluding those whose ancestor is also in the pool) are collected into two pools: `GlobalDeleted` and `GlobalInserted`.
@@ -887,11 +897,19 @@ A change's category is the **maximum** over all the rules that match it.
 | Go: a method was added to an exported interface that code outside the package can implement (it has no unexported method) | `BreakingApi` | Red warning |
 | Go: a field was added to a struct; any change to an unexported member, or to a type that is not exported | `Structural` | Details section |
 | Go: a struct field tag changed (`json:"name"`) | `Behavioral` | Review-first list |
+| Rust: a `pub` field or a variant of an exported struct, enum or union was removed or changed; its header changed (generics, `where` clause); a `pub` field was narrowed (`pub` → `pub(crate)`); a public tuple field moved | `BreakingApi` | Red warning |
+| Rust: a field was added to an exported struct that code outside the crate can build with a literal (every field `pub`, not `#[non_exhaustive]`), or a variant to an exported enum that is not `#[non_exhaustive]` (exhaustive `match`es break) | `BreakingApi` | Red warning |
+| Rust: an exported type lost a derived trait (`#[derive(Clone)]`) or became `#[non_exhaustive]` | `BreakingApi` | Red warning |
+| Rust: an exported trait gained a required item (a method without a default body, an associated type, a constant without a default, a supertrait), or a method lost its default body | `BreakingApi` | Red warning |
+| Rust: a name re-exported with `pub use` is no longer re-exported (`pub use a::{b, c}` → `pub use a::b`) | `BreakingApi` | Red warning |
+| Rust: an attribute of a type or member changed (`#[serde(rename = "x")]`), an explicit discriminant changed, or variants were reordered | `Behavioral` | Review-first list |
+| Rust: a private field was added or changed in a struct that cannot be built with a literal outside the crate; a field was made more visible; a variant was added to a `#[non_exhaustive]` enum; any change to a type that is not exported | `Structural` | Details section |
 
 **What "exported" means:**
 - **TS/JS:** `export function/class/const/interface/type`, `export default`, `export { a, b as c }` lists (resolved to definitions in the same file), `export * from` / `export { x } from` re-exports, CommonJS `module.exports = ...` / `exports.x = ...` (best effort).
 - **Python:** if the module has `__all__`, only the names it lists; otherwise the module-level names that do not start with `_`. Methods of exported classes that do not start with `_`, and dunder methods (`__init__`, `__call__`...), are public API too.
 - **Go:** names that start with an upper-case letter. A method is exported when both its name and its receiver type are (`func (c *Client) Do` is `Client.Do`). Struct fields and interface methods follow the same rule, member by member (table above). Go structs are types without behavior of their own, so a change to one is judged by its members, like an interface, not as a statement change.
+- **Rust:** items with an unrestricted `pub` whose enclosing inline modules are all `pub`; `pub(crate)`, `pub(super)` and `pub(in path)` keep an item inside the crate. A method of an inherent `impl Type` needs its own `pub` and a public type; a method of `impl Trait for Type` is exported when the type is; the items of a public trait are exported with it. `macro_rules!` is exported with `#[macro_export]`. `pub use` re-exports names. Structs, enums and unions are judged member by member, like Go structs (table above). Whether a file's module is reachable from the crate root is not checked yet: every file is treated as a public module (Phase 11b).
 
 **Package API (with a call graph):** "exported" above is per module. Inside a package, an internal module's exports are not API: nobody outside the repository can import them, and references inside it would make the change dangling (§7.4). So after the call graph is built, a `BreakingApi` change that leaves no dangling references is demoted to `Structural` when its symbol is not package API. Its breaking evidence becomes `Structural` and is marked "(not part of the package API)". A symbol is package API unless:
 - it is in a test file (§7.6);
@@ -903,10 +921,10 @@ TS/JS code outside such a package (an application, or an entry that could not be
 
 **Local rename rule:** all `Updated` actions inside a definition change one identifier into another. The change is `Structural`, with `LocalRename` evidence, when all of these hold:
 1. The old → new name mapping is consistent and one-to-one (bijective).
-2. Every old name is bound inside the definition: a parameter; `let/const/var`; a Python assignment target, `for` target, `except ... as`, or comprehension variable; a Go `:=` target (including `for k, v := range`, `case v := <-ch` and `switch t := x.(type)`), `var` or `const` name.
+2. Every old name is bound inside the definition: a parameter; `let/const/var`; a Python assignment target, `for` target, `except ... as`, or comprehension variable; a Go `:=` target (including `for k, v := range`, `case v := <-ch` and `switch t := x.(type)`), `var` or `const` name; a Rust `let` or `for` pattern, closure parameter or `match`/`if let` pattern binding.
 3. The new name is not used for another binding in the old definition.
 
-**Parameter name exception:** in TS/JS and Go parameter names are not part of the API (`Structural`). In Python, renaming a parameter of an exported function that is not positional-only (before `/`) breaks callers that pass keyword arguments → `BreakingApi`.
+**Parameter name exception:** in TS/JS, Go and Rust parameter names are not part of the API (`Structural`). In Python, renaming a parameter of an exported function that is not positional-only (before `/`) breaks callers that pass keyword arguments → `BreakingApi`.
 
 ### 6.8. Signature Compatibility Rules (exported functions and methods)
 
@@ -928,6 +946,8 @@ TS/JS code outside such a package (an application, or an entry that could not be
 | Only the body changed | Does not break (may be `Behavioral` by the body) |
 
 **Go** has no optional, default or keyword parameters, and arguments bind by position only. So its rules are positional: a parameter added, removed or retyped at any position breaks (Go has no implicit conversions; types are compared by subtree hash); a renamed parameter does not. A final variadic parameter (`...T`) may be added, since calls keep compiling, but not removed or retyped. A result type is compared as the list of its types without names (`(n int, err error)` = `(int, error)`, `int` = `(int)`): changing it breaks; adding a result where there was none does not break calls; removing one does. Receiver and type parameter changes are not analyzed yet.
+
+**Rust** uses the same positional rules: nothing is optional and arguments bind by position. The receiver is a parameter named `self` typed by how it is taken (`self`, `&self`, `&mut self`; `mut self` is `self`, since `mut` only makes the binding mutable), so changing it breaks callers, and removing it (a method becomes an associated function) breaks them too. A return type is compared by subtree hash; removing it breaks; adding one where there was none does not. `async` added or removed breaks. Generic parameters, lifetimes and `where` clauses are not analyzed yet.
 
 For exported classes: deleting or renaming a public method breaks, and the rules above apply to public method and constructor signatures. Private members (`#x`, `private`, Python `_x`) are excluded.
 
@@ -1124,7 +1144,8 @@ All calculations use **integer arithmetic** (no floating-point differences acros
 
 - **Phase 1 languages:** TypeScript/TSX/JavaScript (the two languages of `tree-sitter-typescript` + `tree-sitter-javascript`; one adapter family, since their node kinds are largely shared) and Python (`tree-sitter-python`).
 - **Go** (`tree-sitter-go`, Phase 7): the parser, canonicalization, the diff rules and the call graph (§7.2, §7.3): `go.mod` module paths, a package as a directory, `SameModule` for calls between the files of one package, `Exact` through imports.
-- **Later expansion languages:** Rust, Java. In package-scoped languages (Go, Java), resolution within the same package is `SameModule`.
+- **Rust** (`tree-sitter-rust`, Phase 11): 11a adds the parser, canonicalization and the diff rules; Rust files enter the call graph with same-file edges and name-based `Heuristic` edges only. 11b adds module resolution (`mod`, `crate::`, `super::`, Cargo workspaces), the package API rule, a rustfmt corpus and Rust pull requests in the regression set.
+- **Later expansion languages:** Java. In package-scoped languages (Go, Java), resolution within the same package is `SameModule`.
 - **Tree-sitter version compatibility:** the grammar crates must lie within the ABI range supported by the core `tree-sitter` crate; versions are pinned together in the workspace, and a smoke test checks that every grammar loads.
 - **Files outside the AST:** Markdown, YAML, JSON and unsupported languages are not skipped silently; the report lists them transparently, with line statistics, in a "files not analyzed on the AST" section.
 
@@ -1134,6 +1155,8 @@ All calculations use **integer arithmetic** (no floating-point differences acros
 **Python definition forms:** `function_definition`, `class_definition` and the `decorated_definition` wrapping them (decorators are part of the definition; a decorator change is a change of the definition and is used for entry point detection).
 
 **Go definition forms:** `function_declaration`; `method_declaration`, named `Receiver.Method` after its receiver type (`(c *Client)`, `(l *List[T])` → `Client`, `List`), although it is not nested in the type; each `type_spec` and `type_alias` of a `type` declaration (a struct type is a class, an interface type an interface, anything else a type alias; the `type` keyword and a group's parentheses are a definition wrapper, §6.6). Struct fields and interface methods are members, not definitions. Package-level `var` and `const` are module-level code, as in Python and TS/JS. Doc comments are ordinary comments (trivia).
+
+**Rust definition forms:** `function_item`; `struct_item`, `enum_item` and `union_item` (classes); `trait_item` (an interface) with its methods as `Trait.method`, with or without a default body; `type_item` (a type alias); `macro_definition` (a function); the methods of `impl Type` and `impl Trait for Type` as `Type.method`, although they are not nested in the type; inline `mod name { .. }` modules give a path prefix (`api.handler`). Each definition includes its attributes (§6.2). Fields and variants are members, not definitions. `const`, `static` and `impl` headers are module-level code. Doc comments are ordinary comments (trivia).
 
 ---
 
@@ -1528,6 +1551,11 @@ The phases are implemented in order; each phase is committed once its acceptance
 - **Acceptance criteria:** a package name and its subpaths resolve through `exports` (exact keys, `*` patterns, conditions), the entry fields or the source layout, with build outputs and declaration files mapped back to sources; workspace globs with `!` exclusions are honored; a nested tsconfig's `paths` win over the root's; a name that only shares a prefix with a package (`@acme/core-extra`) stays external; the regression set keeps the same findings.
 - **Status:** done. Tests: the resolver unit tests `npm_workspaces`, `pnpm_workspace_lists`, `workspace_package_entries`, `nearest_tsconfig_wins` and `package_file_maps_declarations_to_sources`, and the graph scenario `ts_workspaces` (a pnpm workspace whose shared package changes a signature and deletes an export, used from a UI package and an app with its own tsconfig `paths`, plus a fixture package excluded by a `!` pattern). The regression set gives the same findings; on TanStack Query the blast radius crosses packages (§12.6).
 
+### Phase 11 — Rust
+- **Work:** Rust as the fifth language, in two steps. 11a: the grammar, the adapter (canonicalization, attributes, definitions, references, signatures, entry point hints), the file policy and the diff rules (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 11b: the call graph (module resolution with `mod`, `crate::`, `super::` and Cargo workspaces, the package API rule), then a rustfmt corpus and Rust pull requests in the regression set.
+- **Acceptance criteria:** rustfmt-only changes are `Cosmetic`; the Rust API rules of §6.7 and §6.8 are covered by tests; adding or removing an item's first attribute keeps it one definition; the browser extension's WASM still builds; in 11b, callers in other modules and crates are found through `use` paths.
+- **Status:** 11a is done. `tree-sitter-rust` has an external scanner in C, and the WASM module still builds with no unresolved C symbol. Tests: Rust cases in `blastree-ast/tests/equivalence.rs` (spellings, rustfmt-style reformatting, different meanings) and `extraction.rs` (definitions and exports, signatures, references, entry points), the literal unit test in `canon.rs`, and the diff scenario `rust_api` (struct fields and visibility, enum variants with and without `#[non_exhaustive]`, a removed derive, trait items, receivers, `async`, a removed re-export, an attribute added to an item, a local rename in a closure, and a rustfmt-only change).
+
 ### Final Step — English Pass
 - This document was translated into English as `docs/SPEC.md` (`SPEC.tr.md` remains as the Turkish copy); the README was translated as well.
 
@@ -1597,5 +1625,5 @@ The phases are implemented in order; each phase is committed once its acceptance
 - Python implicit string concatenation (`"a" "b"` = `"ab"`).
 - Recognizing function ↔ method conversions (moving into a class) as moves.
 - An incremental parse cache.
-- More languages: Rust, Java.
+- More languages: Java.
 - Go: receiver (`T` ↔ `*T`) and type parameter changes in signatures; exported package-level `var`/`const` as API; type inference for method calls on variables (`e := &Engine{}; e.Total()` is `Heuristic`); evaluating build constraints; `go.work` and `vendor/` directories.

@@ -19,6 +19,7 @@ mod grammar;
 mod lines;
 mod matcher;
 mod model;
+mod rust;
 mod signature;
 mod tree;
 

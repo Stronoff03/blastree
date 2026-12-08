@@ -26,7 +26,8 @@ pub(crate) fn breaking_changes(
     }
     match language {
         LanguageId::Python => python(old, new, &mut out),
-        LanguageId::Go => go(old, new, &mut out),
+        // Rust arguments also bind by position only, with nothing optional.
+        LanguageId::Go | LanguageId::Rust => go(old, new, &mut out),
         LanguageId::TypeScript | LanguageId::Tsx | LanguageId::JavaScript => {
             ecmascript(old, new, &mut out);
         }

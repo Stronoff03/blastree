@@ -6,7 +6,7 @@ use tree_sitter::{Node, Parser};
 
 use crate::{
     hash::{internal_hash, leaf_hash},
-    lang::{LanguageAdapter, NodeTreatment, Unordered},
+    lang::{ATTRIBUTED_ITEM, LanguageAdapter, NodeTreatment, Unordered},
     parse::{ParseError, ParseOptions},
     types::{
         AstArena, Hash32, IrNode, LanguageId, NodeId, SemanticRole, Span, Trivia, TriviaKind,
@@ -49,7 +49,8 @@ impl GrammarNames {
 }
 
 fn grammar_names(adapter: &dyn LanguageAdapter) -> &'static GrammarNames {
-    static TABLES: [OnceLock<GrammarNames>; 5] = [
+    static TABLES: [OnceLock<GrammarNames>; 6] = [
+        OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
         OnceLock::new(),
@@ -62,6 +63,7 @@ fn grammar_names(adapter: &dyn LanguageAdapter) -> &'static GrammarNames {
         LanguageId::JavaScript => 2,
         LanguageId::Python => 3,
         LanguageId::Go => 4,
+        LanguageId::Rust => 5,
     };
     TABLES[slot].get_or_init(|| GrammarNames::new(&adapter.tree_sitter_language()))
 }
@@ -71,6 +73,9 @@ struct Pending<'t> {
     parent: Option<NodeId>,
     field: Option<&'static str>,
     depth: usize,
+    /// Attributes and comments before `node` that the IR builder groups
+    /// with it under an [`ATTRIBUTED_ITEM`] node.
+    prefix: Vec<(Node<'t>, Option<&'static str>)>,
 }
 
 pub(crate) fn build_arena(
@@ -95,15 +100,41 @@ pub(crate) fn build_arena(
         parent: None,
         field: None,
         depth: 0,
+        prefix: Vec::new(),
     }];
 
     while let Some(Pending {
         node,
         mut parent,
         mut field,
-        depth,
+        mut depth,
+        prefix,
     }) = stack.pop()
     {
+        if let Some(&(first, _)) = prefix.first() {
+            let mut span = Span::of(&node);
+            let start = Span::of(&first);
+            (span.start_byte, span.start_line, span.start_col) =
+                (start.start_byte, start.start_line, start.start_col);
+            let id = push_node(&mut nodes, parent, ATTRIBUTED_ITEM, field, true, None, span);
+            depth += 1;
+            // The attributes first, then the item, in source order.
+            stack.push(Pending {
+                node,
+                parent: Some(id),
+                field,
+                depth,
+                prefix: Vec::new(),
+            });
+            stack.extend(prefix.into_iter().rev().map(|(n, f)| Pending {
+                node: n,
+                parent: Some(id),
+                field: f,
+                depth,
+                prefix: Vec::new(),
+            }));
+            continue;
+        }
         if node.is_error() || node.is_missing() {
             parse_errors.push(Span::of(&node));
         }
@@ -124,6 +155,7 @@ pub(crate) fn build_arena(
                         parent,
                         field,
                         depth,
+                        prefix: Vec::new(),
                     });
                     continue;
                 }
@@ -144,6 +176,7 @@ pub(crate) fn build_arena(
                         parent,
                         field,
                         depth,
+                        prefix: Vec::new(),
                     });
                     continue;
                 }
@@ -205,12 +238,14 @@ pub(crate) fn build_arena(
                         parent: Some(id),
                         field: names.field(cursor.field_id()),
                         depth: depth + 1,
+                        prefix: Vec::new(),
                     });
                     if !cursor.goto_next_sibling() {
                         break;
                     }
                 }
             }
+            let children = group_attributes(adapter, children);
             // The stack is LIFO: push in reverse so children are built in order.
             stack.extend(children.into_iter().rev());
         }
@@ -229,6 +264,38 @@ pub(crate) fn build_arena(
         trivia,
         parse_errors,
     })
+}
+
+/// Moves each run of attributes (and the comments among them) into the
+/// `prefix` of the named node that follows the run. A run with nothing
+/// after it stays as it is.
+fn group_attributes<'t>(
+    adapter: &dyn LanguageAdapter,
+    children: Vec<Pending<'t>>,
+) -> Vec<Pending<'t>> {
+    if !children.iter().any(|c| adapter.is_attribute(c.node.kind())) {
+        return children;
+    }
+    let mut out: Vec<Pending<'t>> = Vec::with_capacity(children.len());
+    let mut run: Vec<Pending<'t>> = Vec::new();
+    for child in children {
+        let kind = child.node.kind();
+        let is_attribute = adapter.is_attribute(kind);
+        if is_attribute || (!run.is_empty() && child.node.is_extra()) {
+            run.push(child);
+            continue;
+        }
+        if !run.is_empty() && child.node.is_named() {
+            let mut child = child;
+            child.prefix = run.drain(..).map(|p| (p.node, p.field)).collect();
+            out.push(child);
+            continue;
+        }
+        out.append(&mut run);
+        out.push(child);
+    }
+    out.append(&mut run);
+    out
 }
 
 fn push_node(

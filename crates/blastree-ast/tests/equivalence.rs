@@ -520,3 +520,109 @@ fn go_different_meanings() {
         assert_differ(LanguageId::Go, a, b);
     }
 }
+
+fn rust_func(body: &str) -> String {
+    format!("fn f() {{\n    {body}\n}}\n")
+}
+
+#[test]
+fn rust_equivalent_spellings() {
+    let bodies = [
+        (r#"let s = r"a";"#, r#"let s = "a";"#),
+        (r##"let s = r#"a"b"#;"##, r#"let s = "a\"b";"#),
+        (r#"let s = "\x41\u{42}";"#, r#"let s = "AB";"#),
+        ("let s = \"one \\\n        two\";", r#"let s = "one two";"#),
+        (r#"let b = br"x";"#, r#"let b = b"x";"#),
+        (r"let c = '\u{41}';", "let c = 'A';"),
+        (r"let c = b'\x41';", "let c = b'A';"),
+        ("let n = 0x1F;", "let n = 31;"),
+        ("let n = 0o17;", "let n = 15;"),
+        ("let n = 0b1_0000;", "let n = 16;"),
+        ("let n = 1_000;", "let n = 1000;"),
+        ("let n = 1_u8;", "let n = 1u8;"),
+        ("let x = 1.5e3;", "let x = 1500.0;"),
+        ("let x = 1.;", "let x = 1.0;"),
+        ("let y = (a * b) + c;", "let y = a * b + c;"),
+        ("if (a) { g(); }", "if a {\n        g();\n    }"),
+        ("g(a, b,);", "g(a, b);"),
+        ("let v = vec![1, 2,];", "let v = vec![1, 2];"),
+        ("let t = (1, 2,);", "let t = (1, 2);"),
+        (
+            "match x { 0 => {}, _ => (), }",
+            "match x {\n        0 => {}\n        _ => (),\n    }",
+        ),
+        ("g(); // note", "g();"),
+        ("g();;", "g();"),
+        ("if a { return 1 }", "if a {\n        return 1;\n    }"),
+        ("loop { break }", "loop {\n        break;\n    }"),
+        ("let s = S { a: 1, b: 2, };", "let s = S { a: 1, b: 2 };"),
+    ];
+    for (a, b) in bodies {
+        assert_same(LanguageId::Rust, &rust_func(a), &rust_func(b));
+    }
+    let files = [
+        ("use a::{c, b};\n", "use a::{b, c};\n"),
+        ("use a::{b,};\n", "use a::{b};\n"),
+        ("pub( crate ) fn f() {}\n", "pub(crate) fn f() {}\n"),
+        (
+            "#[derive(Debug)] struct A;\n",
+            "#[derive(Debug)]\nstruct A;\n",
+        ),
+        ("struct A { x: u8, }\n", "struct A {\n    x: u8\n}\n"),
+        ("enum E { A, B, }\n", "enum E {\n    A,\n    B\n}\n"),
+        ("/// Docs.\nfn f() {}\n", "/// Other docs.\nfn f() {}\n"),
+    ];
+    for (a, b) in files {
+        assert_same(LanguageId::Rust, a, b);
+    }
+}
+
+#[test]
+fn rustfmt_style_reformatting_is_invisible() {
+    let before = "use std::fmt;\npub fn total(items:&[Item],rate:f64)->Result<f64,fmt::Error>{\nlet mut s=0.0;\nfor i in items.iter(){ s+=i.price*(i.qty as f64); }\nif s<0.0 { return Err(fmt::Error) }\nOk(s*(1.0+rate))\n}\n";
+    let after = "use std::fmt;\n\npub fn total(items: &[Item], rate: f64) -> Result<f64, fmt::Error> {\n    let mut s = 0.0;\n    for i in items.iter() {\n        s += i.price * (i.qty as f64);\n    }\n    if s < 0.0 {\n        return Err(fmt::Error);\n    }\n    Ok(s * (1.0 + rate))\n}\n";
+    assert_same(LanguageId::Rust, before, after);
+}
+
+#[test]
+fn rust_different_meanings() {
+    let bodies = [
+        ("let x = 1;", "let x = 1u8;"),
+        ("let x = 1;", "let x = 1.0;"),
+        ("let x = 1u32;", "let x = 1u64;"),
+        ("let x = 'a';", r#"let x = "a";"#),
+        ("let x = b'a';", "let x = 'a';"),
+        (r#"let x = b"a";"#, r#"let x = "a";"#),
+        (r#"let x = c"a";"#, r#"let x = "a";"#),
+        ("let y = (a + b) * c;", "let y = a + b * c;"),
+        ("let v = vec![(1, 2)];", "let v = vec![[1, 2]];"),
+        ("let v = vec![1, 2];", "let v = vec![1; 2];"),
+        ("(self.f)();", "self.f();"),
+        ("let x = 1;", "let mut x = 1;"),
+        ("let x = y?;", "let x = y;"),
+        ("let x = &y;", "let x = &mut y;"),
+        ("let t = (1,);", "let t = (1);"),
+        ("x", "x;"),
+    ];
+    for (a, b) in bodies {
+        assert_differ(LanguageId::Rust, &rust_func(a), &rust_func(b));
+    }
+    let files = [
+        ("pub fn f() {}\n", "pub(crate) fn f() {}\n"),
+        ("fn f(a: u8, b: u16) {}\n", "fn f(b: u16, a: u8) {}\n"),
+        (
+            "impl T { fn m(&self) {} }\n",
+            "impl T { fn m(&mut self) {} }\n",
+        ),
+        (
+            "#[derive(Debug)]\nstruct A;\n",
+            "#[derive(Clone)]\nstruct A;\n",
+        ),
+        ("struct A(u8);\n", "struct A { x: u8 }\n"),
+        ("use a::b;\n", "pub use a::b;\n"),
+        ("async fn f() {}\n", "fn f() {}\n"),
+    ];
+    for (a, b) in files {
+        assert_differ(LanguageId::Rust, a, b);
+    }
+}

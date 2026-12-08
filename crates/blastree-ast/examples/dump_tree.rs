@@ -23,6 +23,7 @@ fn main() -> ExitCode {
         Some("js" | "jsx" | "mjs" | "cjs") => tree_sitter_javascript::LANGUAGE.into(),
         Some("py" | "pyi") => tree_sitter_python::LANGUAGE.into(),
         Some("go") => tree_sitter_go::LANGUAGE.into(),
+        Some("rs") => tree_sitter_rust::LANGUAGE.into(),
         _ => {
             eprintln!("unsupported extension: {path}");
             return ExitCode::from(2);

@@ -83,6 +83,7 @@ pub fn language_for_path(path: &str) -> Option<LanguageId> {
         "js" | "jsx" | "mjs" | "cjs" => Some(LanguageId::JavaScript),
         "py" | "pyi" => Some(LanguageId::Python),
         "go" => Some(LanguageId::Go),
+        "rs" => Some(LanguageId::Rust),
         _ => None,
     }
 }
