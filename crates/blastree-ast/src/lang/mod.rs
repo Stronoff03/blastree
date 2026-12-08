@@ -3,6 +3,7 @@
 mod ecmascript;
 mod go;
 mod python;
+mod rust;
 
 use tree_sitter::Node;
 
@@ -93,6 +94,14 @@ pub trait LanguageAdapter: Send + Sync {
         Unordered::No
     }
 
+    /// True for a node that annotates the next sibling, such as a Rust
+    /// `#[derive(Debug)]`. The IR builder wraps a run of such nodes and the
+    /// node after them in one [`ATTRIBUTED_ITEM`] node, so the attributes
+    /// belong to what they annotate (like a Python decorated definition).
+    fn is_attribute(&self, _kind: &str) -> bool {
+        false
+    }
+
     fn classify_role(&self, node: &Node<'_>) -> SemanticRole;
 
     // --- Called on the finished IR ---
@@ -110,8 +119,13 @@ pub fn adapter_for(language: LanguageId) -> &'static dyn LanguageAdapter {
         LanguageId::JavaScript => &ecmascript::JAVASCRIPT,
         LanguageId::Python => &python::PYTHON,
         LanguageId::Go => &go::GO,
+        LanguageId::Rust => &rust::RUST,
     }
 }
+
+/// Kind of the synthetic node that holds attributes and the node they
+/// annotate (see [`LanguageAdapter::is_attribute`]).
+pub const ATTRIBUTED_ITEM: &str = "attributed_item";
 
 /// Maps every node to the innermost definition that contains it.
 pub(crate) struct Owners<'a> {

@@ -104,6 +104,8 @@ Python and Go type reference edges (SPEC Phase 9) change no finding either. One 
 
 Monorepo workspace resolution (SPEC Phase 10) changes nothing in this set, which has no workspaces. It was checked on five TanStack Query commits instead (`1ef42087c`, `3e36f30e0`, `645d5d130`, `a1119e5a3`, `b160291d1`), a pnpm workspace of 27 library packages plus examples and integrations, by running the binaries from before and after: the findings and the unresolved import counts are the same, and the blast radius now reaches other packages. For `a1119e5a3` (an internal change to `hydrate` in `query-core`) it grows from 3 definite users to 296, in the framework packages, their tests and the examples; the risk goes from 70 to 100.
 
+Rust support (SPEC Phase 11a) adds no Rust repository to the set yet (that is Phase 11b). It also changes tree matching: subtrees with several equal-hash candidates are matched only within the same definition scope. The rerun of the whole set gives exactly the same findings and risk scores.
+
 All 8 intentional breaks are caught. The sample is small: 35 pull requests from 15 projects. The rate measures this set, not every project.
 
 ## The rule that came out of it

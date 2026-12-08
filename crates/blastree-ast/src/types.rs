@@ -54,6 +54,7 @@ pub enum LanguageId {
     JavaScript,
     Python,
     Go,
+    Rust,
 }
 
 impl LanguageId {
@@ -65,6 +66,7 @@ impl LanguageId {
             Self::JavaScript => "javascript",
             Self::Python => "python",
             Self::Go => "go",
+            Self::Rust => "rust",
         }
     }
 

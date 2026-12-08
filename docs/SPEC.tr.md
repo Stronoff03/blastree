@@ -220,7 +220,7 @@ pub struct AstArena {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum LanguageId { TypeScript, Tsx, JavaScript, Python }
+pub enum LanguageId { TypeScript, Tsx, JavaScript, Python, Go, Rust }
 
 #[derive(Debug, Clone)]
 pub struct Trivia { pub kind: TriviaKind, pub span: Span }
@@ -661,6 +661,7 @@ Her değişen dosya için sırasıyla:
 | `.js`, `.jsx`, `.mjs`, `.cjs` | `tree-sitter-javascript` |
 | `.py`, `.pyi` | `tree-sitter-python` |
 | `.go` | `tree-sitter-go` |
+| `.rs` | `tree-sitter-rust` |
 
 Eşleşmeyenler → `unsupported_language`. Bu adımlardan elenen dosyalar sessizce atlanmaz; raporun "AST dışı dosyalar" bölümünde satır istatistikleriyle listelenir.
 
@@ -680,6 +681,7 @@ IR, tree-sitter ağacı üzerinde ön-sıra (pre-order) yürüyüşle kurulur. H
 
 **b) `Drop` — anlamsız ayraçlar**
 - Anonim ayraç token'ları: `,` `;` `(` `)` `[` `]` `{` `}` ve dile göre benzerleri. Yapı bilgisi zaten ebeveyn düğümün türünde (`arguments`, `array`, `object`, `tuple`...) taşındığı için bu token'ları atmak güvenlidir. Böylece trailing comma ve noktalı virgül/ASI farkları kendiliğinden yok olur.
+- **İstisna (Rust):** Bir makro çağrısının veya özniteliğin argümanları (`vec![...]`, `#[derive(...)]`) bir token ağacıdır: tek yapısı ayraçları olan ham token'lar. Ayraçlar orada korunur, böylece `vec![(1, 2)]` ile `vec![[1, 2]]` farklı kalır; yalnızca kapanış ayracından önceki sondaki virgül atılır.
 - **Operatörler ve anahtar kelimeler atılmaz** (`+`, `===`, `!`, `?.`, `async`, `static`, `await`...): anlam taşırlar.
 
 **c) `Unwrap` — gereksiz gruplama parantezleri**
@@ -700,6 +702,10 @@ Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_
 | Go string (`".."`, `` `..` ``) | Go string'leri bayt dizisidir: kaçışlar (`\n`, `\"`, `\xHH`, `\ooo`, `\uHHHH`, `\UHHHHHHHH`) baytlara çözülür; böylece `"\xc3\xa9"`, `"\u00e9"` ve `"é"` aynı string'dir. Ham string'lerden satır başı (CR) karakterleri atılır (Go spesifikasyonu); böylece `` `a"b` `` = `"a\"b"`. Baytlar geçerli UTF-8 değilse veya bir kaçış geçersizse ham metin. |
 | Go rune (`'a'`) | Kod noktası ve `rune:` önekiyle etiketlenir: `'a'` = `'\x61'` = `'\u0061'`, ama `97` değil (varsayılan tipi farklıdır). |
 | Go sayı | Go sabitleri kesindir, bu yüzden float'lar `f64`'e **yuvarlanmaz**: etiket, anlamlı basamaklar ve onun kuvveti olarak kesin ondalık değerdir (`1.5e3` = `1500.0` → `float:15e2`; `0.1` ≠ `0.10000000000000000001`). Tamsayılar `int:` önekiyle ondalığa çevrilir (`0x1F`, `0o37`, `037` → `int:31`: baştaki `0` sekizlik demektir). Sanal sayılar `imag:` öneki alır (`1i` = `1.0i`). Onaltılık float'lar ham kalır. |
+| Rust string (`".."`, `r#".."#`, `b".."`, `c".."`) | Kaçışlar (`\n`, `\xHH`, `\u{H..}`, satır devamı) çözülür ve etiket çözülmüş değerdir; böylece ham string kaçışlı yazımına eşittir (`r"a"` = `"a"`). **`b` ve `c` önekleri korunur** (`&[u8]` ve `&CStr` farklı tiplerdir); `br".."` = `b".."`. UTF-8 olmayan bayt string'leri baytlarıyla etiketlenir. |
+| Rust karakter ve bayt (`'a'`, `b'a'`) | `char:` veya `byte:` önekiyle kod noktası: `'A'` = `'\x41'` = `'\u{41}'`, ama `b'A'` (bir `u8`) `'A'` değildir. |
+| Rust sayı | Go'daki gibi değerler kesindir: tamsayılar ondalığa (`0x1F`, `0o37`, `3_1` → `int:31`), float'lar kesin ondalık değerlerine (`1.5e3` = `1500.0`, `1.` = `1.0`) çevrilir. **Tip son eki korunur** (`1u8` → `int:1:u8`, yani `1` ≠ `1u8`); ondalık bir tamsayıdaki `f32`/`f64` onu float yapar (`2f32` = `2.0_f32`). |
+| Rust görünürlüğü (`pub`, `pub(crate)`) | Sıkıştırılmış metniyle etiketlenen tek yaprak (`pub( crate )` = `pub(crate)`); böylece bir görünürlüğün daraltılması tek düğümün güncellenmesidir ve bir dosyadaki çok sayıda `pub` token'ı öğeler arasında eşlenmez. |
 | Regex | Ham metin. |
 
 **e) Yapısal eşdeğerlikler (sentetik normalizasyon)**
@@ -724,8 +730,12 @@ Tree-sitter'da string literal'leri yaprak değildir (`string_fragment`, `escape_
 | `gofmt -s`: `[]T{T{1}}` vs `[]T{{1}}`; `[]*T{&T{1}}` vs `[]*T{{1}}`; `map[K]V{K{1}: V{2}}` vs `map[K]V{{1}: {2}}` | `UnwrapField("body")`: bir dizi, dilim veya map literal'inin elemanı, anahtarı veya değeri olarak yazılmış bir bileşik literal, tipi eleman, anahtar veya değer tipiyle aynı yazılmışsa (boşluklar yok sayılır) `{...}` gövdesiyle değiştirilir. Dıştaki literal'in tipi kendi metninden, o da atlanmışsa çevresindeki literal'den okunur. `&T{...}` için beklenen tip `*T` olmalıdır ve `&` de gider (`UnwrapField("operand")`). gofmt gibi kural yalnızca sözdizimine bakar: struct tipli `S{T{}}` ya da `[]any{T{}}` `T`'sini korur. |
 | `gofmt -s`: `s[a:len(s)]` vs `s[a:]` | Dilim ifadesinin sonu `len(s)` ise, `s` dilimlenen tanımlayıcının kendisiyse ve kapasite yoksa atılır. `s.f[a:len(s.f)]` korunur, gofmt da korur. |
 | `gofmt -s`: `for x, _ = range v` vs `for x = range v`; `for _ = range v` vs `for range v` | `range` ifadesinin boş (`_`) ikinci değişkeni atılır; tamamen boş sol taraf `=` veya `:=` ile birlikte atılır. |
+| Rust öznitelikleri: `#[derive(Debug)] struct A;` vs aynısı iki satırda | Gramerde öznitelikler, işaretledikleri öğenin kardeşidir. IR kurucu bir öznitelik dizisini (ve aralarındaki yorumları) ve sonraki öğeyi, Python `decorated_definition`'ı gibi sentetik bir `attributed_item` düğümüne sarar; böylece bir öznitelik değişikliği tanımın değişikliğidir (`LanguageAdapter::is_attribute`). |
+| Rust `use a::{c, b}` vs `use a::{b, c}` | Bir `use` listesinin adları sırasız bir kümedir (rustfmt onları sıralar). |
+| Bir bloğun sonunda Rust `return x;` vs `return x` (`break`, `continue` da) | rustfmt `;` ekler; ifade her iki durumda da akışı keser, bu yüzden deyim ifadenin kendisiyle değiştirilir. `x;` ile `x` farklı kalır. |
+| Rust fazladan `;`: `match x { .. };` | `empty_statement` atılır. Parantezler açılır, ancak çağrılan bir alanın çevresindekiler hariç: `(self.f)()` bir alanı, `self.f()` bir metodu çağırır. |
 
-> **Sınır:** Bu kurallar Prettier, Black ve gofmt'nin (`-s` ile ve `-s` olmadan) yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier, Black ve gofmt çıktılarından oluşan bir test korpusu ile ölçülür (§12).
+> **Sınır:** Bu kurallar Prettier, Black ve gofmt'nin (`-s` ile ve `-s` olmadan) yaygın dönüşümlerini kapsar; "her formatlayıcı çıktısında bit-bit aynı hash" garantisi verilmez. Kapsam, gerçek Prettier, Black ve gofmt çıktılarından oluşan bir test korpusu ile ölçülür (§12). rustfmt şimdilik eşdeğerlik testleriyle kapsanır; bir rustfmt korpusu Rust çağrı grafiğiyle birlikte planlanmıştır (Faz 11b).
 
 ### 6.3. Merkle Hash
 
@@ -748,7 +758,7 @@ Eşleme, GumTree algoritmasının uyarlanmış halidir. Dosya çiftleri şöyle 
 
 **Faz A — Dosya içi Top-Down (izomorfik alt ağaçlar):**
 - Her iki ağacın düğümleri `height`'e göre öncelik kuyruğuna alınır; en yüksekten başlanarak `subtree_hash`'i eşit olan ve `height >= min_height` (varsayılan 2) alt ağaçlar eşlenir; eşlenen alt ağacın tüm torunları da eşlenir.
-- Aynı hash birden fazla adayda varsa aday çiftler bekletilir ve sonunda ebeveyn Dice benzerliğine göre, eşitlikte ön-sıra indeks farkının en küçüğüne göre (deterministik) seçilir.
+- Aynı hash birden fazla adayda varsa aday çiftler bekletilir ve sonunda ebeveyn Dice benzerliğine göre, eşitlikte ön-sıra indeks farkının en küçüğüne göre (deterministik) seçilir. Yalnızca B fazının tanım kapsamı kısıtını geçen çiftler tutulur; böylece bir tanımın küçük, tekrarlanan bir alt ağacı (bir Rust `pub(crate)`'i, yaygın bir çağrı) başka bir tanıma eşlenmez.
 
 **Faz B — PR geneli birebir taşıma (`CrossFileMoved`):**
 - Faz A'dan sonra eşleşmemiş kalan **maksimal** tanım alt ağaçları (`FunctionDef`, `MethodDef`, `ClassOrStructDef`, `InterfaceOrTraitDef`, `TypeAliasDef`; atası da havuzda olanlar hariç) iki havuzda toplanır: `GlobalDeleted` ve `GlobalInserted`.
@@ -861,11 +871,19 @@ Bir değişikliğin kategorisi, kendisine uyan tüm kuralların **maksimumudur**
 | Go: paket dışındaki kodun uygulayabildiği (export edilmeyen metodu olmayan) export edilen bir arayüze metot eklendi | `BreakingApi` | Kırmızı uyarı |
 | Go: bir struct'a alan eklendi; export edilmeyen bir üyede veya export edilmeyen bir tipte herhangi bir değişiklik | `Structural` | Detay bölümü |
 | Go: bir struct alan etiketi değişti (`json:"name"`) | `Behavioral` | Öncelikli liste |
+| Rust: export edilen bir struct, enum veya union'ın `pub` alanı ya da varyantı silindi veya değişti; başlığı değişti (generic'ler, `where` koşulu); bir `pub` alan daraltıldı (`pub` → `pub(crate)`); açık bir tuple alanı yer değiştirdi | `BreakingApi` | Kırmızı uyarı |
+| Rust: crate dışındaki kodun literal ile kurabildiği (tüm alanları `pub`, `#[non_exhaustive]` değil) export edilen bir struct'a alan, ya da `#[non_exhaustive]` olmayan export edilen bir enum'a varyant eklendi (kapsayıcı `match`'ler kırılır) | `BreakingApi` | Kırmızı uyarı |
+| Rust: export edilen bir tip türetilmiş bir trait'i kaybetti (`#[derive(Clone)]`) veya `#[non_exhaustive]` oldu | `BreakingApi` | Kırmızı uyarı |
+| Rust: export edilen bir trait'e zorunlu bir öğe eklendi (varsayılan gövdesi olmayan bir metot, bir ilişkili tip, varsayılanı olmayan bir sabit, bir üst trait) veya bir metot varsayılan gövdesini kaybetti | `BreakingApi` | Kırmızı uyarı |
+| Rust: `pub use` ile yeniden export edilen bir ad artık export edilmiyor (`pub use a::{b, c}` → `pub use a::b`) | `BreakingApi` | Kırmızı uyarı |
+| Rust: bir tipin veya üyenin özniteliği değişti (`#[serde(rename = "x")]`), açık bir ayırt edici değer (discriminant) değişti veya varyantların sırası değişti | `Behavioral` | Öncelikli liste |
+| Rust: crate dışında literal ile kurulamayan bir struct'a özel bir alan eklendi veya özel alanı değişti; bir alan daha görünür yapıldı; `#[non_exhaustive]` bir enum'a varyant eklendi; export edilmeyen bir tipte herhangi bir değişiklik | `Structural` | Detay bölümü |
 
 **"Export edilen" tanımı:**
 - **TS/JS:** `export function/class/const/interface/type`, `export default`, `export { a, b as c }` listeleri (aynı dosyadaki tanımlara çözümlenir), `export * from` / `export { x } from` re-export'ları, CommonJS `module.exports = ...` / `exports.x = ...` (en iyi çaba).
 - **Python:** Modülde `__all__` varsa yalnızca onda listelenen adlar; yoksa `_` ile başlamayan modül seviyesi adlar. Export edilen sınıfların `_` ile başlamayan metotları ve dunder metotları (`__init__`, `__call__`...) da dışa açık API'dir.
 - **Go:** Büyük harfle başlayan adlar. Bir metot, hem adı hem alıcı (receiver) tipi export edilmişse export edilmiştir (`func (c *Client) Do`, `Client.Do`'dur). Struct alanları ve arayüz metotları aynı kurala üye üye uyar (yukarıdaki tablo). Go struct'ları kendine ait davranışı olmayan tiplerdir; bu yüzden birindeki değişiklik deyim değişikliği olarak değil, bir arayüzdeki gibi üyelerine göre değerlendirilir.
+- **Rust:** Kısıtsız `pub` taşıyan ve çevreleyen satır içi modüllerinin tümü `pub` olan öğeler; `pub(crate)`, `pub(super)` ve `pub(in path)` bir öğeyi crate içinde tutar. Doğrudan bir `impl Type` metodu kendi `pub`'ına ve açık bir tipe ihtiyaç duyar; `impl Trait for Type` metodu, tip export edilmişse export edilmiştir; açık bir trait'in öğeleri onunla birlikte export edilir. `macro_rules!`, `#[macro_export]` ile export edilir. `pub use` adları yeniden export eder. Struct, enum ve union'lar Go struct'ları gibi üye üye değerlendirilir (yukarıdaki tablo). Bir dosyanın modülünün crate kökünden erişilebilir olup olmadığı henüz denetlenmez: her dosya açık bir modül sayılır (Faz 11b).
 
 **Paket API'si (çağrı grafiği varken):** Yukarıdaki "export edilmiş" tanımı modül bazındadır. Bir paketin içinde iç modüllerin export'ları API değildir: repo dışından kimse onları import edemez, repo içindeki referanslar da değişikliği sarkan referansa çevirirdi (§7.4). Bu yüzden çağrı grafiği kurulduktan sonra, sarkan referans bırakmayan bir `BreakingApi` değişikliği, sembolü paket API'si değilse `Structural`'a indirilir. Kırıcı kanıtları `Structural` olur ve "(not part of the package API)" notu alır. Bir sembol paket API'sidir; şu durumlar hariç:
 - test dosyasındadır (§7.6);
@@ -875,7 +893,7 @@ Bir değişikliğin kategorisi, kendisine uyan tüm kuralların **maksimumudur**
 
 Böyle bir paketin dışındaki TS/JS kodu (bir uygulama veya girişi çevrilemeyen bir paket) modül bazındaki kuralı korur. `blastree diff` ve tarayıcı eklentisinde çağrı grafiği olmadığı için onlar da korur. Kural, regresyon setinden doğdu (§12.6).
 
-**Yerel yeniden adlandırma kuralı:** Bir tanımın içindeki tüm `Updated` aksiyonları tanımlayıcı → tanımlayıcı ise ve: (1) eski → yeni ad eşlemesi tutarlı ve birebir (bijektif) ise, (2) her eski ad tanımın içinde bağlanmışsa (parametre; `let/const/var`; Python atama hedefi, `for` hedefi, `except ... as`, comprehension değişkeni; Go `:=` hedefi (`for k, v := range`, `case v := <-ch` ve `switch t := x.(type)` dahil), `var` veya `const` adı), (3) yeni ad eski tanımda başka bir bağlama için kullanılmıyorsa → `LocalRename` kanıtıyla `Structural`. **Parametre adı istisnası:** TS/JS ve Go'da parametre adları API'nin parçası değildir (Structural); Python'da export edilen bir fonksiyonun konumsal-yalnız (`/` öncesi) olmayan bir parametresinin adı değişirse keyword argüman kullanan çağırıcılar kırılır → `BreakingApi`.
+**Yerel yeniden adlandırma kuralı:** Bir tanımın içindeki tüm `Updated` aksiyonları tanımlayıcı → tanımlayıcı ise ve: (1) eski → yeni ad eşlemesi tutarlı ve birebir (bijektif) ise, (2) her eski ad tanımın içinde bağlanmışsa (parametre; `let/const/var`; Python atama hedefi, `for` hedefi, `except ... as`, comprehension değişkeni; Go `:=` hedefi (`for k, v := range`, `case v := <-ch` ve `switch t := x.(type)` dahil), `var` veya `const` adı; Rust `let` veya `for` deseni, closure parametresi ya da `match`/`if let` desen bağlaması), (3) yeni ad eski tanımda başka bir bağlama için kullanılmıyorsa → `LocalRename` kanıtıyla `Structural`. **Parametre adı istisnası:** TS/JS, Go ve Rust'ta parametre adları API'nin parçası değildir (Structural); Python'da export edilen bir fonksiyonun konumsal-yalnız (`/` öncesi) olmayan bir parametresinin adı değişirse keyword argüman kullanan çağırıcılar kırılır → `BreakingApi`.
 
 ### 6.8. İmza Uyumluluk Kuralları (export edilen fonksiyon ve metotlar)
 
@@ -897,6 +915,8 @@ Böyle bir paketin dışındaki TS/JS kodu (bir uygulama veya girişi çevrileme
 | Yalnızca gövde değişti | Kırmaz (gövdeye göre `Behavioral` olabilir) |
 
 **Go**'da opsiyonel, varsayılan değerli veya keyword parametre yoktur; argümanlar yalnızca konuma göre bağlanır. Bu yüzden kuralları konumsaldır: herhangi bir konumda parametre eklenmesi, silinmesi veya tipinin değişmesi kırar (Go'da örtük dönüşüm yoktur; tipler alt ağaç hash'iyle karşılaştırılır); parametre adının değişmesi kırmaz. Sona değişken sayıda argüman alan bir parametre (`...T`) eklenebilir, çünkü çağrılar derlenmeye devam eder; ama silinmesi veya tipinin değişmesi kırar. Sonuç tipi, adları olmadan tiplerinin listesi olarak karşılaştırılır (`(n int, err error)` = `(int, error)`, `int` = `(int)`): değişmesi kırar; sonucu olmayan bir fonksiyona sonuç eklenmesi çağrıları kırmaz; bir sonucun silinmesi kırar. Alıcı ve tip parametresi değişiklikleri henüz analiz edilmez.
+
+**Rust** aynı konumsal kuralları kullanır: hiçbir şey opsiyonel değildir ve argümanlar konuma göre bağlanır. Alıcı, nasıl alındığına göre tiplenen `self` adlı bir parametredir (`self`, `&self`, `&mut self`; `mut` yalnızca bağlamayı değiştirilebilir yaptığı için `mut self`, `self`'tir); bu yüzden değişmesi çağırıcıları kırar, silinmesi de (metot ilişkili fonksiyona dönüşür) kırar. Dönüş tipi alt ağaç hash'iyle karşılaştırılır; silinmesi kırar, olmayan yere eklenmesi kırmaz. `async` eklenmesi veya kaldırılması kırar. Generic parametreler, ömürler (lifetime) ve `where` koşulları henüz analiz edilmez.
 
 Export edilen sınıflarda: public metot silinmesi/yeniden adlandırılması ve public metot ile constructor imzalarına yukarıdaki kuralların uygulanması. Private üyeler (`#x`, `private`, Python `_x`) hariçtir.
 
@@ -1093,7 +1113,8 @@ Tüm hesap **tamsayı aritmetiğiyle** yapılır (platformlar arası kayan nokta
 
 - **Faz 1 dilleri:** TypeScript/TSX/JavaScript (`tree-sitter-typescript` iki dil + `tree-sitter-javascript`; düğüm türleri büyük ölçüde ortak olduğundan tek adaptör ailesi) ve Python (`tree-sitter-python`).
 - **Go** (`tree-sitter-go`, Faz 7): ayrıştırıcı, kanonikleştirme, diff kuralları ve çağrı grafiği (§7.2, §7.3): `go.mod` modül yolları, dizin olarak paket, bir paketin dosyaları arasındaki çağrılar için `SameModule`, import üzerinden `Exact`.
-- **Sonraki genişleme dilleri:** Rust, Java. Paket kapsamlı dillerde (Go, Java) aynı paket içi çözümleme `SameModule`'dür.
+- **Rust** (`tree-sitter-rust`, Faz 11): 11a ayrıştırıcıyı, kanonikleştirmeyi ve diff kurallarını ekler; Rust dosyaları çağrı grafiğine yalnızca aynı dosya kenarlarıyla ve ada göre `Heuristic` kenarlarla girer. 11b modül çözümlemeyi (`mod`, `crate::`, `super::`, Cargo workspace'leri), paket API kuralını, bir rustfmt korpusunu ve regresyon setine Rust PR'larını ekler.
+- **Sonraki genişleme dilleri:** Java. Paket kapsamlı dillerde (Go, Java) aynı paket içi çözümleme `SameModule`'dür.
 - **Tree-sitter sürüm uyumu:** Gramer crate'leri, çekirdek `tree-sitter` crate'inin desteklediği ABI aralığında olmalıdır; sürümler workspace'te birlikte sabitlenir ve bir smoke test her gramerin yüklendiğini doğrular.
 - **AST dışı dosyalar:** Markdown, YAML, JSON ve desteklenmeyen diller sessizce atlanmaz; raporda "AST dışı dosyalar" bölümünde satır istatistikleriyle şeffaf biçimde listelenir.
 
@@ -1103,6 +1124,8 @@ Tüm hesap **tamsayı aritmetiğiyle** yapılır (platformlar arası kayan nokta
 **Python tanım biçimleri:** `function_definition`, `class_definition` ve bunları saran `decorated_definition` (dekoratörler tanımın parçasıdır; dekoratör değişikliği tanımın değişikliğidir ve giriş noktası tespitinde kullanılır).
 
 **Go tanım biçimleri:** `function_declaration`; tipin içinde yer almasa da alıcı tipine göre `Alıcı.Metot` olarak adlandırılan `method_declaration` (`(c *Client)`, `(l *List[T])` → `Client`, `List`); bir `type` bildiriminin her `type_spec` ve `type_alias`'ı (struct tipi sınıf, arayüz tipi arayüz, gerisi tip takma adıdır; `type` anahtar kelimesi ve bir grubun parantezleri tanım sarmalayıcısıdır, §6.6). Struct alanları ve arayüz metotları tanım değil üyedir. Paket seviyesindeki `var` ve `const`, Python ve TS/JS'deki gibi modül seviyesi koddur. Doc yorumları sıradan yorumlardır (trivia).
+
+**Rust tanım biçimleri:** `function_item`; `struct_item`, `enum_item` ve `union_item` (sınıflar); varsayılan gövdeli veya gövdesiz metotlarıyla (`Trait.metot`) birlikte `trait_item` (bir arayüz); `type_item` (bir tip takma adı); `macro_definition` (bir fonksiyon); tipin içinde yer almasalar da `Tip.metot` olarak `impl Type` ve `impl Trait for Type` metotları; satır içi `mod ad { .. }` modülleri bir yol öneki verir (`api.handler`). Her tanım öznitelikleriyle birliktedir (§6.2). Alanlar ve varyantlar tanım değil üyedir. `const`, `static` ve `impl` başlıkları modül seviyesi koddur. Doc yorumları sıradan yorumlardır (trivia).
 
 ---
 
@@ -1497,6 +1520,11 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - **Kabul kriteri:** Bir paket adı ve alt yolları `exports` (tam anahtarlar, `*` desenleri, koşullar), giriş alanları veya kaynak düzeni üzerinden çözülür; derleme çıktıları ve bildirim dosyaları kaynaklarına eşlenir; `!` hariç tutmalı workspace glob'larına uyulur; iç içe bir tsconfig'in `paths`'i kökünkine üstün gelir; bir paketle yalnızca öneki paylaşan bir ad (`@acme/core-extra`) harici kalır; regresyon seti aynı bulguları korur.
 - **Durum:** Tamam. Testler: çözümleyici birim testleri `npm_workspaces`, `pnpm_workspace_lists`, `workspace_package_entries`, `nearest_tsconfig_wins` ve `package_file_maps_declarations_to_sources`, ve `ts_workspaces` graph senaryosu (paylaşılan paketi bir imzayı değiştiren ve bir export'u silen bir pnpm workspace'i; bir UI paketinden ve kendi tsconfig `paths`'i olan bir uygulamadan kullanılır; ayrıca `!` deseniyle hariç tutulan bir fixture paketi). Regresyon seti aynı bulguları verir; TanStack Query'de etki alanı paketler arasında geçer (§12.6).
 
+### Faz 11 — Rust
+- **Yapılacaklar:** İki adımda beşinci dil olarak Rust. 11a: gramer, adaptör (kanonikleştirme, öznitelikler, tanımlar, referanslar, imzalar, giriş noktası ipuçları), dosya politikası ve diff kuralları (§6.1, §6.2, §6.4, §6.7, §6.8, §8). 11b: çağrı grafiği (`mod`, `crate::`, `super::` ve Cargo workspace'leriyle modül çözümleme, paket API kuralı), ardından bir rustfmt korpusu ve regresyon setinde Rust PR'ları.
+- **Kabul kriteri:** Yalnızca rustfmt kaynaklı değişiklikler `Cosmetic` olur; §6.7 ve §6.8'in Rust API kuralları testlerle kapsanır; bir öğeye ilk özniteliğin eklenmesi veya kaldırılması onu tek tanım olarak tutar; tarayıcı eklentisinin WASM'ı hâlâ derlenir; 11b'de diğer modül ve crate'lerdeki çağırıcılar `use` yollarıyla bulunur.
+- **Durum:** 11a tamam. `tree-sitter-rust`'ın C ile yazılmış bir harici tarayıcısı (external scanner) vardır ve WASM modülü çözülmemiş C sembolü olmadan hâlâ derlenir. Testler: `blastree-ast/tests/equivalence.rs` (yazımlar, rustfmt tarzı biçimlendirme, farklı anlamlar) ve `extraction.rs` (tanımlar ve export'lar, imzalar, referanslar, giriş noktaları) içindeki Rust durumları, `canon.rs` içindeki literal birim testi ve `rust_api` diff senaryosu (struct alanları ve görünürlük, `#[non_exhaustive]` olan ve olmayan enum varyantları, kaldırılan bir derive, trait öğeleri, alıcılar, `async`, kaldırılan bir yeniden export, bir öğeye eklenen öznitelik, bir closure içindeki yerel yeniden adlandırma ve yalnızca rustfmt kaynaklı bir değişiklik).
+
 ### Son Adım — İngilizce'ye Geçiş
 - Bu doküman İngilizce `docs/SPEC.md` olarak çevrildi (`SPEC.tr.md` Türkçe kopya olarak kalır); README de çevrildi.
 
@@ -1566,5 +1594,5 @@ Fazlar sırayla uygulanır; her faz kabul kriteri doğrulandıktan ve testler ge
 - Python örtük string birleştirmesi (`"a" "b"` = `"ab"`).
 - Fonksiyon ↔ metot dönüşümlerinin (sınıfa taşıma) taşıma olarak tanınması.
 - Artımlı (incremental) parse önbelleği.
-- Diğer diller: Rust, Java.
+- Diğer diller: Java.
 - Go: imzalarda alıcı (`T` ↔ `*T`) ve tip parametresi değişiklikleri; export edilen paket seviyesi `var`/`const`'ların API sayılması; değişkenler üzerindeki metot çağrıları için tip çıkarımı (`e := &Engine{}; e.Total()` `Heuristic`'tir); derleme kısıtlarının değerlendirilmesi; `go.work` ve `vendor/` dizinleri.

@@ -173,9 +173,11 @@ impl Matcher<'_, '_> {
         }
 
         // Ambiguous candidates: best parent similarity first, then the
-        // closest position, then node order.
+        // closest position, then node order. A part of one definition is not
+        // matched into another (`pub` of one struct onto another's).
         let mut scored: Vec<(Ratio, u32, NodeId, NodeId)> = candidates
             .into_iter()
+            .filter(|&(a, b)| self.same_scope(a, b))
             .map(|(a, b)| {
                 let parents = (a != old_root && b != new_root)
                     .then(|| self.old.parent(a).zip(self.new.parent(b)))

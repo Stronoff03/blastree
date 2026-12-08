@@ -1159,3 +1159,316 @@ fn go_entry_points() {
     let library = parse(LanguageId::Go, "package lib\n\nfunc main() {}\n");
     assert!(library.entry_points.is_empty());
 }
+
+const RS: &str = r#"
+use std::collections::{BTreeMap as Map, HashMap};
+use crate::models::{self, Order};
+use super::*;
+use log as _;
+pub use pricing::price_of as price;
+extern crate serde;
+
+/// A client.
+#[derive(Debug, Clone)]
+pub struct Client<T: Send> {
+    pub name: String,
+    inner: T,
+}
+
+struct Hidden;
+
+pub enum Shape {
+    Circle(f64),
+}
+
+pub trait Store: Send + Clone {
+    fn get(&self, id: u64) -> Option<u8>;
+    fn all(&mut self) -> Vec<u8> {
+        Vec::new()
+    }
+}
+
+pub type Res<T> = Result<T, Error>;
+
+impl<T: Send> Client<T> {
+    pub fn new(name: &str, inner: T) -> Self {
+        Self { name: name.to_string(), inner }
+    }
+
+    pub(crate) async fn send(&self, body: &[u8], n: usize) -> Result<(), Error> {
+        let order = Order::default();
+        helper::run(body, models::total(&order));
+        println!("{}", format_body(body));
+        (self.handler)(n);
+        Ok(())
+    }
+}
+
+impl Store for Client<u8> {
+    fn get(&self, id: u64) -> Option<u8> {
+        None
+    }
+}
+
+impl Store for Hidden {
+    fn get(&self, _id: u64) -> Option<u8> {
+        Some(1)
+    }
+}
+
+pub mod api {
+    pub fn handler() {}
+    fn private() {}
+}
+
+mod internal {
+    pub fn deep() {}
+}
+
+#[macro_export]
+macro_rules! square {
+    ($x:expr) => {
+        $x * $x
+    };
+}
+
+macro_rules! local {
+    () => {};
+}
+
+fn format_body(body: &[u8]) -> String {
+    let make = Hidden {};
+    let f = format_body;
+    String::new()
+}
+
+#[get("/users")]
+async fn list_users() -> String {
+    String::new()
+}
+
+fn main() {
+    let app = Router::new().route("/health", get(health));
+}
+"#;
+
+#[test]
+fn rust_definitions_and_exports() {
+    let file = parse_at("src/lib.rs", LanguageId::Rust, RS);
+    let names = def_names(&file);
+    for expected in [
+        "Client",
+        "Hidden",
+        "Shape",
+        "Store",
+        "Store.get",
+        "Store.all",
+        "Res",
+        "Client.new",
+        "Client.send",
+        "Client.get",
+        "Hidden.get",
+        "api.handler",
+        "api.private",
+        "internal.deep",
+        "square",
+        "local",
+        "format_body",
+        "list_users",
+        "main",
+    ] {
+        assert!(names.contains(&expected), "missing {expected}: {names:?}");
+    }
+    assert_eq!(def(&file, "Client").role, SemanticRole::ClassOrStructDef);
+    assert_eq!(def(&file, "Store").role, SemanticRole::InterfaceOrTraitDef);
+    assert_eq!(def(&file, "Store.get").role, SemanticRole::MethodDef);
+    assert_eq!(def(&file, "Client.new").role, SemanticRole::MethodDef);
+    assert_eq!(def(&file, "Res").role, SemanticRole::TypeAliasDef);
+    // The attributed item owns its attributes.
+    assert!(
+        file.arena
+            .text(def(&file, "Client").node)
+            .starts_with("#[derive")
+    );
+
+    // Only an unrestricted `pub` in public modules exports; trait-impl
+    // methods are as visible as their type.
+    let exported = exported(&file);
+    for name in [
+        "Client",
+        "Shape",
+        "Store",
+        "Store.get",
+        "Store.all",
+        "Res",
+        "Client.new",
+        "Client.get",
+        "api.handler",
+        "square",
+    ] {
+        assert!(
+            exported.contains(&name),
+            "{name} should be exported: {exported:?}"
+        );
+    }
+    for name in [
+        "Hidden",
+        "Hidden.get",
+        "Client.send",
+        "api.private",
+        "internal.deep",
+        "local",
+        "format_body",
+        "main",
+    ] {
+        assert!(!exported.contains(&name), "{name} should not be exported");
+    }
+}
+
+#[test]
+fn rust_signatures() {
+    let file = parse(LanguageId::Rust, RS);
+    let sig = def(&file, "Client.send").signature.clone().unwrap();
+    let shape: Vec<_> = sig
+        .params
+        .iter()
+        .map(|p| (p.name.as_str(), p.kind, p.type_text.as_deref()))
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("self", ParamKind::Positional, Some("&self")),
+            ("body", ParamKind::Positional, Some("&[u8]")),
+            ("n", ParamKind::Positional, Some("usize")),
+        ]
+    );
+    // Type texts are compact: whitespace only between words.
+    assert_eq!(sig.return_type.as_deref(), Some("Result<(),Error>"));
+    assert!(sig.is_async);
+    assert!(sig.params.iter().all(|p| !p.optional));
+    // `mut self` only makes the binding mutable; `&mut self` is a
+    // different receiver.
+    let a = parse(LanguageId::Rust, "impl T { fn m(mut self) {} }\n");
+    let b = parse(LanguageId::Rust, "impl T { fn m(self) {} }\n");
+    let receiver = |f: &ParsedFile| f.definitions[0].signature.clone().unwrap().params[0].clone();
+    assert_eq!(receiver(&a).type_text, receiver(&b).type_text);
+    let c = parse(LanguageId::Rust, "impl T { fn m(&mut self) {} }\n");
+    assert_ne!(receiver(&b).type_text, receiver(&c).type_text);
+    // Formatting does not change type hashes.
+    let d = parse(
+        LanguageId::Rust,
+        "fn f(a: Vec< u8 >) -> Option<( u8 , u16 )> {}\n",
+    );
+    let e = parse(
+        LanguageId::Rust,
+        "fn f(a: Vec<u8>) -> Option<(u8, u16)> {}\n",
+    );
+    let (sd, se) = (
+        d.definitions[0].signature.clone().unwrap(),
+        e.definitions[0].signature.clone().unwrap(),
+    );
+    assert_eq!(sd.params[0].type_hash, se.params[0].type_hash);
+    assert_eq!(sd.return_type_hash, se.return_type_hash);
+}
+
+#[test]
+fn rust_references() {
+    let file = parse(LanguageId::Rust, RS);
+    let imports: Vec<_> = file
+        .references
+        .iter()
+        .filter_map(|r| match &r.kind {
+            ReferenceKind::Import {
+                module,
+                imported,
+                local,
+            } => Some((module.as_str(), imported.clone(), local.as_str())),
+            ReferenceKind::ReExport {
+                module,
+                imported,
+                exported,
+            } => Some((module.as_str(), imported.clone(), exported.as_str())),
+            _ => None,
+        })
+        .collect();
+    let named = |n: &str| ImportedName::Named(n.into());
+    assert_eq!(
+        imports,
+        [
+            ("std::collections", named("BTreeMap"), "Map"),
+            ("std::collections", named("HashMap"), "HashMap"),
+            ("crate::models", ImportedName::Namespace, "models"),
+            ("crate::models", named("Order"), "Order"),
+            ("super", ImportedName::Namespace, "*"),
+            ("log", ImportedName::Namespace, ""),
+            ("pricing", named("price_of"), "price"),
+            ("serde", ImportedName::Namespace, "serde"),
+        ]
+    );
+    assert!(
+        file.references
+            .iter()
+            .any(|r| r.target == "price_of" && matches!(r.kind, ReferenceKind::ReExport { .. }))
+    );
+
+    let call = |q: Option<&str>| {
+        let q = q.map(String::from);
+        move |k: &ReferenceKind| {
+            *k == ReferenceKind::Call {
+                qualifier: q.clone(),
+            }
+        }
+    };
+    assert_ref(&file, "Client.send", "default", call(Some("Order")));
+    assert_ref(&file, "Client.send", "run", call(Some("helper")));
+    assert_ref(&file, "Client.send", "total", call(Some("models")));
+    assert_ref(&file, "Client.send", "println", call(None));
+    // A call inside a macro's tokens.
+    assert_ref(&file, "Client.send", "format_body", call(None));
+    assert_ref(&file, "Client.new", "to_string", call(Some("name")));
+    // `#[derive(Debug)]` is not a call.
+    assert!(!has_ref(&file, "Client", "Debug", |k| matches!(
+        k,
+        ReferenceKind::Call { .. }
+    )));
+    // Struct literals construct; `Self { .. }` names no type.
+    assert_ref(&file, "format_body", "Hidden", |k| {
+        *k == ReferenceKind::New { qualifier: None }
+    });
+    assert!(!has_ref(&file, "Client.new", "Self", |_| true));
+    // Trait impls and supertraits are like base classes.
+    assert_ref(&file, "Client", "Store", |k| *k == ReferenceKind::Extends);
+    assert_ref(&file, "Hidden", "Store", |k| *k == ReferenceKind::Extends);
+    assert_ref(&file, "Store", "Send", |k| *k == ReferenceKind::Extends);
+    assert_ref(&file, "Store", "Clone", |k| *k == ReferenceKind::Extends);
+    // A function passed as a value.
+    assert_ref(&file, "format_body", "format_body", |k| {
+        *k == ReferenceKind::ValueRef
+    });
+    assert_ref(&file, "main", "health", |k| *k == ReferenceKind::ValueRef);
+    // Types used in signatures and bodies; not type parameters, the type
+    // being declared or `Self`.
+    assert_ref(&file, "Res", "Error", is_type_ref);
+    assert_ref(&file, "Client.send", "Error", is_type_ref);
+    assert!(!has_ref(&file, "Client", "T", is_type_ref));
+    assert!(!has_ref(&file, "Client", "Client", is_type_ref));
+    assert!(!has_ref(&file, "Client.new", "Self", is_type_ref));
+}
+
+#[test]
+fn rust_entry_points() {
+    let file = parse(LanguageId::Rust, RS);
+    let hints: Vec<_> = file
+        .entry_points
+        .iter()
+        .map(|h| (h.kind, h.symbol.as_str()))
+        .collect();
+    assert_eq!(
+        hints,
+        [
+            (EntryPointKind::HttpRoute, "list_users"),
+            (EntryPointKind::Main, "main"),
+            (EntryPointKind::HttpRoute, "health"),
+        ]
+    );
+}

@@ -4,7 +4,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use blastree_ast::{
-    LanguageId, MODULE_SYMBOL, NodeId, ReferenceKind, SemanticRole, Span, SymbolDef,
+    AstArena, LanguageId, MODULE_SYMBOL, NodeId, ReferenceKind, SemanticRole, Span, SymbolDef,
+    lang::ATTRIBUTED_ITEM,
 };
 
 use crate::{
@@ -13,12 +14,12 @@ use crate::{
     model::{
         ChangeCategory, DiffOptions, EditAction, Evidence, EvidenceKind, LineRange, SemanticChange,
     },
-    signature,
+    rust, signature,
     tree::{FileView, Loc, Mapping, Sides},
 };
 
 /// Parents whose children are statements or members.
-const BLOCK_KINDS: [&str; 9] = [
+const BLOCK_KINDS: [&str; 10] = [
     "statement_block",
     "block",
     "program",
@@ -29,6 +30,8 @@ const BLOCK_KINDS: [&str; 9] = [
     // Go: statements sit in a `statement_list` inside a block or case.
     "statement_list",
     "source_file",
+    // Rust: the items of a module, `impl` or trait body.
+    "declaration_list",
 ];
 
 /// Line ranges of one side of each file pair, with a level: 1 structural,
@@ -178,11 +181,29 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         for view in sides.old.iter().flatten() {
             for (k, def) in view.defs().iter().enumerate() {
                 let node = def.node;
-                let partner = map.of_old(Loc::new(view.file, node)).and_then(|p| {
+                let partner_of = |node: NodeId| {
+                    let p = map.of_old(Loc::new(view.file, node))?;
                     let new_view = sides.new[p.file as usize].as_ref()?;
-                    let &def = new_view.def_at.get(&p.node)?;
+                    // An item that gained its first attribute is now inside
+                    // an attributed item, which is the definition node.
+                    let wrapper = new_view
+                        .parent(p.node)
+                        .filter(|&w| new_view.arena.kind(w) == ATTRIBUTED_ITEM);
+                    let &def = new_view
+                        .def_at
+                        .get(&p.node)
+                        .or_else(|| new_view.def_at.get(&wrapper?))?;
                     Some(DefRef { file: p.file, def })
-                });
+                };
+                // An item that lost its last attribute: its item is matched.
+                let partner = partner_of(node)
+                    .or_else(|| {
+                        (view.arena.kind(node) == ATTRIBUTED_ITEM)
+                            .then(|| view.arena.children(node).last().copied())
+                            .flatten()
+                            .and_then(partner_of)
+                    })
+                    .filter(|p| new_unit[p.file as usize][p.def] == usize::MAX);
                 let index = units.len();
                 units.push(Unit {
                     old: Some(DefRef {
@@ -477,6 +498,7 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         options: &DiffOptions,
         marks: &mut LineMarks,
     ) -> Option<SemanticChange> {
+        self.hide_separators(unit);
         let u = &self.units[unit];
         if let Some(file) = u.module {
             return self.module_change(unit, file, options, marks);
@@ -484,8 +506,37 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         match (u.old, u.new) {
             (Some(o), Some(n)) => self.pair_change(unit, o, n, options, marks),
             (Some(o), None) => self.deleted_change(unit, o, options, marks),
-            (None, Some(n)) => self.inserted_change(n, marks),
+            (None, Some(n)) => self.inserted_change(n, options, marks),
             (None, None) => None,
+        }
+    }
+
+    /// Hides the separators that Rust keeps in token trees and bounds (`,`
+    /// in `derive(Debug, Clone)`, `+` in `Send + Sync`): the evidence of the
+    /// item next to them already says what changed.
+    fn hide_separators(&mut self, unit: usize) {
+        let hide: Vec<bool> = self.units[unit]
+            .evidence
+            .iter()
+            .map(|e| {
+                let (loc, view) = match (e.old, e.new) {
+                    (Some(l), _) => (l, self.old_view(l.file)),
+                    (None, Some(l)) => (l, self.new_view(l.file)),
+                    (None, None) => return false,
+                };
+                let arena = view.arena;
+                let node = arena.node(loc.node);
+                arena.language == LanguageId::Rust
+                    && e.act != Act::Updated
+                    && !node.is_named
+                    && matches!(node.kind, "," | "+")
+                    && node
+                        .parent
+                        .is_some_and(|p| matches!(arena.kind(p), "token_tree" | "trait_bounds"))
+            })
+            .collect();
+        for (e, hide) in self.units[unit].evidence.iter_mut().zip(hide) {
+            e.hidden |= hide;
         }
     }
 
@@ -502,8 +553,39 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         let mut evidence = std::mem::take(&mut self.units[unit].evidence);
         let own_moved = self.units[unit].own_moved;
 
+        let is_rust = ov.arena.language == LanguageId::Rust;
+        // Rust structs, enums and unions: decided member by member.
+        if is_rust && od.role == SemanticRole::ClassOrStructDef {
+            let constructible = rust::is_constructible(ov.arena, od.node);
+            let non_exhaustive = rust::is_non_exhaustive(ov.arena, od.node);
+            for e in &mut evidence {
+                e.category = self.rust_member_category(e, od, nd, constructible, non_exhaustive);
+            }
+        }
+        // Rust traits: implementations break when the trait gains a
+        // supertrait, an associated type or a constant without a default.
+        else if is_rust && od.role == SemanticRole::InterfaceOrTraitDef {
+            for e in &mut evidence {
+                e.category = match e.act {
+                    _ if !od.is_exported => ChangeCategory::Structural,
+                    Act::Deleted | Act::Updated => ChangeCategory::BreakingApi,
+                    Act::Inserted
+                        if e.new.is_some_and(|l| {
+                            rust::is_required_trait_item(
+                                self.new_view(l.file).arena,
+                                nd.node,
+                                l.node,
+                            )
+                        }) =>
+                    {
+                        ChangeCategory::BreakingApi
+                    }
+                    _ => ChangeCategory::Structural,
+                };
+            }
+        }
         // Go structs and interfaces: decided member by member.
-        if ov.arena.language == LanguageId::Go
+        else if ov.arena.language == LanguageId::Go
             && matches!(
                 od.role,
                 SemanticRole::ClassOrStructDef | SemanticRole::InterfaceOrTraitDef
@@ -573,6 +655,9 @@ impl<'s, 'a> Aggregator<'s, 'a> {
                     evidence.push(api(EvidenceKind::SignatureChanged, message));
                 }
             }
+            if is_rust && nd.is_exported {
+                Self::rust_api_evidence(ov.arena, nv.arena, od, nd, &api, &mut evidence);
+            }
         }
 
         let cross_file = o.file != n.file;
@@ -630,6 +715,127 @@ impl<'s, 'a> Aggregator<'s, 'a> {
             evidence_truncated: truncated,
             summary,
         })
+    }
+
+    /// Category of a change to a Rust struct, enum or union (SPEC §6.7).
+    /// Attributes (`#[serde(rename = "x")]`) and enum discriminants change
+    /// behavior. In an exported type, removing or changing a `pub` field or
+    /// a variant breaks its users, and so does a change to the header
+    /// (generics, `where` clause); a new variant breaks exhaustive matches
+    /// unless the enum is `#[non_exhaustive]`, and a new field breaks struct
+    /// literals if every field was `pub` (`constructible`). Making a field
+    /// more visible is structural, making it less visible is breaking.
+    fn rust_member_category(
+        &self,
+        e: &RawEvidence,
+        old: &SymbolDef,
+        new: &SymbolDef,
+        constructible: bool,
+        non_exhaustive: bool,
+    ) -> ChangeCategory {
+        use ChangeCategory::*;
+        let (loc, view, def_node) = match (e.act, e.old, e.new) {
+            (Act::Inserted, _, Some(l)) | (_, None, Some(l)) => {
+                (l, self.new_view(l.file), new.node)
+            }
+            (_, Some(l), _) => (l, self.old_view(l.file), old.node),
+            _ => return e.category,
+        };
+        let arena = view.arena;
+        let member = rust::member(arena, def_node, loc.node);
+        if rust::in_attribute(arena, loc.node, member.unwrap_or(def_node))
+            || member.is_some_and(|m| rust::in_discriminant(arena, loc.node, m))
+        {
+            return Behavioral;
+        }
+        if !old.is_exported {
+            return Structural;
+        }
+        let Some(member) = member else {
+            return if e.act == Act::Moved {
+                Structural
+            } else {
+                BreakingApi
+            };
+        };
+        let item = rust::item_of(arena, member);
+        let visible = rust::member_is_pub(arena, member);
+        let is_variant = arena.kind(item) == "enum_variant";
+        let positional = arena
+            .parent(member)
+            .is_some_and(|b| arena.kind(b) == "ordered_field_declaration_list");
+        let visibility = arena.kind(item) == "visibility_modifier"
+            || rust::in_visibility(arena, loc.node, member);
+        match e.act {
+            // Tuple fields are positional; variant order sets discriminants.
+            Act::Moved if positional && visible => BreakingApi,
+            Act::Moved if is_variant => Behavioral,
+            Act::Moved => Structural,
+            // A new `pub` on a private field widens it; inside an existing
+            // visibility (`pub` -> `pub(crate)`) it narrows it.
+            Act::Inserted if visibility => {
+                let whole = loc.node == item || loc.node == member;
+                if whole || visible {
+                    Structural
+                } else {
+                    BreakingApi
+                }
+            }
+            Act::Inserted if loc.node == member || loc.node == item => {
+                if is_variant {
+                    if non_exhaustive {
+                        Structural
+                    } else {
+                        BreakingApi
+                    }
+                } else if constructible {
+                    BreakingApi
+                } else {
+                    Structural
+                }
+            }
+            _ if visible => BreakingApi,
+            _ => Structural,
+        }
+    }
+
+    /// API evidence of a Rust definition that the member rules do not see:
+    /// a derived trait removed, a type made `#[non_exhaustive]`, a trait
+    /// method that lost its default body.
+    fn rust_api_evidence(
+        oa: &AstArena,
+        na: &AstArena,
+        od: &SymbolDef,
+        nd: &SymbolDef,
+        api: &dyn Fn(EvidenceKind, String) -> RawEvidence,
+        evidence: &mut Vec<RawEvidence>,
+    ) {
+        if od.role == SemanticRole::ClassOrStructDef {
+            let new_derives = rust::derives(na, nd.node);
+            for name in rust::derives(oa, od.node) {
+                if !new_derives.contains(&name) {
+                    evidence.push(api(
+                        EvidenceKind::ExportRemoved,
+                        format!("derived trait `{name}` removed"),
+                    ));
+                }
+            }
+            if !rust::is_non_exhaustive(oa, od.node) && rust::is_non_exhaustive(na, nd.node) {
+                evidence.push(api(
+                    EvidenceKind::SignatureChanged,
+                    "became `#[non_exhaustive]`".to_string(),
+                ));
+            }
+        }
+        if od.role == SemanticRole::MethodDef
+            && !rust::is_required_method(oa, od.node)
+            && rust::is_required_method(na, nd.node)
+        {
+            evidence.push(api(
+                EvidenceKind::SignatureChanged,
+                "default body removed: every implementation must define it".to_string(),
+            ));
+        }
     }
 
     /// Category of a change to a member of a Go struct or interface `def`
@@ -775,7 +981,12 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         lines
     }
 
-    fn inserted_change(&self, n: DefRef, marks: &mut LineMarks) -> Option<SemanticChange> {
+    fn inserted_change(
+        &self,
+        n: DefRef,
+        options: &DiffOptions,
+        marks: &mut LineMarks,
+    ) -> Option<SemanticChange> {
         let nv = self.new_view(n.file);
         if let Some(parent) = nv.enclosing_def(n.def)
             && self.units[self.new_unit[n.file as usize][parent]]
@@ -785,9 +996,34 @@ impl<'s, 'a> Aggregator<'s, 'a> {
             return None;
         }
         let nd = nv.def(n.def);
-        let category = ChangeCategory::Behavioral;
+        let mut evidence = Vec::new();
+        // A Rust trait method without a default body, added to an existing
+        // exported trait: every implementation must now define it.
+        let category = if nv.arena.language == LanguageId::Rust
+            && nd.is_exported
+            && rust::is_required_method(nv.arena, nd.node)
+        {
+            evidence.push(RawEvidence {
+                kind: EvidenceKind::SignatureChanged,
+                category: ChangeCategory::BreakingApi,
+                old: None,
+                new: None,
+                lines: Some((None, Some(nd.span.start_line))),
+                detail: format!(
+                    "required method `{}` added to an exported trait",
+                    nd.qualified_name
+                ),
+                act: Act::Inserted,
+                rename: None,
+                hidden: false,
+            });
+            ChangeCategory::BreakingApi
+        } else {
+            ChangeCategory::Behavioral
+        };
         let new_span = line_range(&nd.span);
         marks.mark(false, n.file, new_span, category);
+        let (evidence, truncated) = self.finish_evidence(evidence, options, marks);
         Some(SemanticChange {
             id: String::new(),
             file_path: nv.arena.file_path.clone(),
@@ -800,8 +1036,8 @@ impl<'s, 'a> Aggregator<'s, 'a> {
             is_exported: nd.is_exported,
             old_span: None,
             new_span: Some(new_span),
-            evidence: Vec::new(),
-            evidence_truncated: 0,
+            evidence,
+            evidence_truncated: truncated,
             summary: summary(
                 EditAction::Inserted,
                 category,
@@ -823,7 +1059,12 @@ impl<'s, 'a> Aggregator<'s, 'a> {
     ) -> Option<SemanticChange> {
         let ov = self.sides.old[file as usize].as_ref();
         let nv = self.sides.new[file as usize].as_ref();
-        let evidence = std::mem::take(&mut self.units[unit].evidence);
+        let mut evidence = std::mem::take(&mut self.units[unit].evidence);
+        if let (Some(o), Some(n)) = (ov, nv)
+            && n.arena.language == LanguageId::Rust
+        {
+            evidence.extend(removed_reexports(o, n));
+        }
         let has_evidence = evidence.iter().any(|e| !e.hidden);
         let action = match (ov, nv) {
             (None, Some(_)) if has_evidence => EditAction::Inserted,
@@ -946,6 +1187,36 @@ impl<'s, 'a> Aggregator<'s, 'a> {
         out.sort_by_key(line_key);
         (out, u32::try_from(truncated).unwrap_or(u32::MAX))
     }
+}
+
+/// Names that a Rust file re-exported with `pub use` and no longer does
+/// (`pub use pricing::{discount, price_of}` -> `pub use pricing::price_of`).
+fn removed_reexports(old: &FileView<'_>, new: &FileView<'_>) -> Vec<RawEvidence> {
+    let exported = |view: &FileView<'_>| -> BTreeMap<String, u32> {
+        let mut out = BTreeMap::new();
+        for r in &view.parsed.references {
+            if let ReferenceKind::ReExport { exported, .. } = &r.kind {
+                out.entry(exported.clone()).or_insert(r.span.start_line);
+            }
+        }
+        out
+    };
+    let still = exported(new);
+    exported(old)
+        .into_iter()
+        .filter(|(name, _)| !still.contains_key(name))
+        .map(|(name, line)| RawEvidence {
+            kind: EvidenceKind::ExportRemoved,
+            category: ChangeCategory::BreakingApi,
+            old: None,
+            new: None,
+            lines: Some((Some(line), None)),
+            detail: format!("re-export `{name}` removed"),
+            act: Act::Deleted,
+            rename: None,
+            hidden: false,
+        })
+        .collect()
 }
 
 fn dedup_units(a: usize, b: usize) -> Vec<usize> {
@@ -1204,6 +1475,21 @@ fn noun(role: SemanticRole, language: LanguageId) -> &'static str {
     }
 }
 
+/// Rust names its kinds of types: `struct`, `enum`, `union`, `trait`.
+fn rust_noun(view: &FileView<'_>, def: &SymbolDef) -> Option<&'static str> {
+    if view.arena.language != LanguageId::Rust {
+        return None;
+    }
+    match view.arena.kind(rust::item_of(view.arena, def.node)) {
+        "struct_item" => Some("struct"),
+        "enum_item" => Some("enum"),
+        "union_item" => Some("union"),
+        "trait_item" => Some("trait"),
+        "macro_definition" => Some("macro"),
+        _ => None,
+    }
+}
+
 fn summary(
     action: EditAction,
     category: ChangeCategory,
@@ -1213,7 +1499,11 @@ fn summary(
     old_view: &FileView<'_>,
     new_view: &FileView<'_>,
 ) -> String {
-    let noun = noun(role, new_view.arena.language);
+    let noun = new
+        .map(|d| (new_view, d))
+        .or(old.map(|d| (old_view, d)))
+        .and_then(|(view, d)| rust_noun(view, d))
+        .unwrap_or_else(|| noun(role, new_view.arena.language));
     let name = new
         .or(old)
         .map_or(MODULE_SYMBOL, |d| d.qualified_name.as_str());
